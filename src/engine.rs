@@ -12,6 +12,8 @@ use uuid::Uuid;
 use crate::{
     dsp::rms,
     model::{Backend, ConversionSettings, Model},
+    recording::Recorder,
+    slots::{self, SLOT_COUNT, Slot},
 };
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -58,6 +60,55 @@ impl ModelPaths {
             self.index.as_deref(),
         )
     }
+
+    pub fn configured(&self, pitch: Option<&str>, force_fp32: bool) -> Result<Self> {
+        let mut result = self.clone();
+        if let Some(detector) = pitch {
+            let (key, filename) = match detector {
+                "crepe_tiny" => ("VC_CREPE_TINY_CHECKPOINT_PATH", "crepe_tiny.pth"),
+                "crepe_tiny_onnx" => ("VC_CREPE_TINY_PATH", "crepe_onnx_tiny.onnx"),
+                "crepe_full" => ("VC_CREPE_FULL_CHECKPOINT_PATH", "crepe_full.pth"),
+                "crepe_full_onnx" => ("VC_CREPE_FULL_PATH", "crepe_onnx_full.onnx"),
+                "fcpe" => ("VC_FCPE_CHECKPOINT_PATH", "fcpe.pt"),
+                "fcpe_onnx" => ("VC_FCPE_PATH", "fcpe.onnx"),
+                "rmvpe" => ("VC_RMVPE_CHECKPOINT_PATH", "rmvpe.pt"),
+                "rmvpe_onnx" => ("VC_RMVPE_PATH", "rmvpe.onnx"),
+                _ => anyhow::bail!("Unsupported pitch detector: {detector}"),
+            };
+            let folder = self
+                .pitch
+                .as_deref()
+                .and_then(std::path::Path::parent)
+                .or_else(|| self.contentvec.parent())
+                .unwrap_or_else(|| std::path::Path::new("pretrain"));
+            result.pitch = Some(
+                std::env::var_os(key)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| folder.join(filename)),
+            );
+        }
+        if force_fp32 {
+            for path in [&mut result.voice, &mut result.contentvec]
+                .into_iter()
+                .chain(result.pitch.as_mut())
+            {
+                if let Some(name) = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_suffix(".fp16.onnx"))
+                {
+                    let candidate = path.with_file_name(format!("{name}.onnx"));
+                    ensure!(
+                        candidate.is_file(),
+                        "Could not find FP32 model {}",
+                        candidate.display()
+                    );
+                    *path = candidate;
+                }
+            }
+        }
+        Ok(result)
+    }
 }
 
 pub struct Converted {
@@ -77,8 +128,21 @@ pub struct Engine {
     pub local: bool,
     pub backend: Backend,
     pub paths: Option<ModelPaths>,
-    pub slots: BTreeMap<u32, ModelPaths>,
+    pub slots: BTreeMap<u32, Slot>,
+    pub model_root: PathBuf,
+    settings_path: PathBuf,
     pub selected_slot: Option<u32>,
+    pub use_onnx: bool,
+    pub pitch_detector: Option<String>,
+    pub force_fp32: bool,
+    pub disable_jit: bool,
+    pub sample_models: Vec<Value>,
+    pub gpus: Vec<Value>,
+    pub local_stats: tokio::sync::broadcast::Sender<Stats>,
+    pub server_audio: crate::audio::ServerAudio,
+    pub audio_control: Option<crate::audio::Control>,
+    recorder: Option<Recorder>,
+    stored_settings: serde_json::Map<String, Value>,
     model: Option<Model>,
     browser: Option<(Uuid, Instant)>,
     source: Option<Source>,
@@ -96,7 +160,22 @@ impl Default for Engine {
             backend: Backend::Cpu,
             paths: None,
             slots: BTreeMap::new(),
+            model_root: std::env::var_os("VC_MODEL_DIR")
+                .map_or_else(|| PathBuf::from("model_dir"), PathBuf::from),
+            settings_path: std::env::var_os("VC_SETTINGS_PATH")
+                .map_or_else(|| PathBuf::from("stored_setting.json"), PathBuf::from),
             selected_slot: None,
+            use_onnx: false,
+            pitch_detector: None,
+            force_fp32: false,
+            disable_jit: false,
+            sample_models: Vec::new(),
+            gpus: vec![json!({"id": -1, "name": "CPU", "backend": "cpu"})],
+            local_stats: tokio::sync::broadcast::channel(8).0,
+            server_audio: crate::audio::ServerAudio::default(),
+            audio_control: None,
+            recorder: None,
+            stored_settings: serde_json::Map::new(),
             model: None,
             browser: None,
             source: None,
@@ -104,7 +183,133 @@ impl Default for Engine {
     }
 }
 
+#[derive(Clone)]
+pub enum Stats {
+    Conversion(f32, [f64; 3]),
+    Error(StreamError),
+}
+
 impl Engine {
+    pub fn restore(&mut self) -> Option<u32> {
+        self.slots = Slot::read_all(&self.model_root);
+        let file = std::fs::File::open(&self.settings_path).ok()?;
+        let saved: Value = serde_json::from_reader(file).ok()?;
+        self.stored_settings = saved.as_object()?.clone();
+        for (key, value) in saved.as_object()? {
+            if matches!(
+                key.as_str(),
+                "passThrough" | "recordIO" | "serverAudioStated"
+            ) {
+                continue;
+            }
+            let _ = self.update(
+                key,
+                &value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_owned),
+            );
+        }
+        let driver = saved["audioDriver"].as_str().unwrap_or("portaudio");
+        if driver != crate::audio::driver_name() {
+            self.server_audio.input_id = -1;
+            self.server_audio.output_id = -1;
+            self.server_audio.monitor_id = -1;
+            self.server_audio.exclusive = false;
+            self.server_audio.asio_input = -1;
+            self.server_audio.asio_output = -1;
+        }
+        let gpu = saved["gpu"]
+            .as_i64()
+            .and_then(|value| i32::try_from(value).ok())
+            .unwrap_or(-1);
+        self.backend = match saved["backend"].as_str() {
+            Some("CUDA") => Backend::Cuda(gpu.max(0)),
+            Some("DirectML") => Backend::DirectMl(gpu.max(0)),
+            Some("ROCm") => Backend::Rocm(gpu.max(0)),
+            None if gpu >= 0 => Backend::available_gpu().unwrap_or_default().device(gpu),
+            _ => Backend::Cpu,
+        };
+        saved["modelSlotIndex"]
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|slot| self.slots.contains_key(slot))
+    }
+
+    pub fn save_settings(&self) -> Result<()> {
+        self.save_settings_overrides([])
+    }
+
+    pub fn save_settings_overrides<const N: usize>(
+        &self,
+        overrides: [(&str, Value); N],
+    ) -> Result<()> {
+        let saved = json!({
+            "modelSlotIndex": self.selected_slot.filter(|index| self.slots.get(index).is_some_and(|slot| slot.stored)).map_or(-1, i64::from),
+            "backend": self.backend.name(), "gpu": self.backend.gpu(), "useONNX": u8::from(self.use_onnx), "audioDriver": crate::audio::driver_name(),
+            "inputSampleRate": self.input_rate, "outputSampleRate": self.output_rate, "serverReadChunkSize": self.chunk_size,
+            "tran": self.settings.transpose, "dstId": self.settings.speaker, "formantShift": self.settings.formant,
+            "silentThreshold": self.settings.silence_db, "crossFadeOverlapSize": self.settings.overlap_seconds,
+            "extraConvertSize": self.settings.context_seconds, "indexRatio": self.settings.index_ratio,
+            "protect": self.settings.protect, "silenceFront": u8::from(self.settings.silence_front),
+            "forceFp32": u8::from(self.force_fp32), "disableJit": u8::from(self.disable_jit),
+            "f0Detector": self.pitch_detector,
+        });
+        let mut data = self.stored_settings.clone();
+        data.extend(saved.as_object().unwrap().clone());
+        for (key, value) in self.server_audio.info() {
+            data.insert(key, value);
+        }
+        for (key, value) in overrides {
+            data.insert(key.to_owned(), value);
+        }
+        for key in ["passThrough", "recordIO", "serverAudioStated"] {
+            data.remove(key);
+        }
+        slots::atomic_write(&self.settings_path, &serde_json::to_vec_pretty(&data)?)
+    }
+
+    pub fn unload(&mut self) {
+        self.model = None;
+        self.paths = None;
+        self.selected_slot = None;
+        self.source = None;
+    }
+
+    pub fn apply_defaults(&mut self, slot: &Slot) {
+        for (key, field) in [
+            ("tran", "defaultTune"),
+            ("formantShift", "defaultFormantShift"),
+            ("indexRatio", "defaultIndexRatio"),
+            ("protect", "defaultProtect"),
+        ] {
+            if let Some(value) = slot.info.get(field) {
+                let _ = self.update(
+                    key,
+                    &value
+                        .as_str()
+                        .map_or_else(|| value.to_string(), str::to_owned),
+                );
+            }
+        }
+    }
+
+    pub fn inference_paths(&self, slot: &Slot) -> Result<ModelPaths> {
+        slot.inference_paths(self.use_onnx)
+            .configured(self.pitch_detector.as_deref(), self.force_fp32)
+    }
+
+    pub fn save_defaults(&mut self) -> Result<()> {
+        if let Some(slot) = self.selected_slot.and_then(|id| self.slots.get_mut(&id)) {
+            slot.update_info([
+                ("defaultTune", json!(self.settings.transpose)),
+                ("defaultFormantShift", json!(self.settings.formant)),
+                ("defaultIndexRatio", json!(self.settings.index_ratio)),
+                ("defaultProtect", json!(self.settings.protect)),
+            ])?;
+        }
+        Ok(())
+    }
+
     pub fn change_model(
         &mut self,
         paths: ModelPaths,
@@ -130,6 +335,7 @@ impl Engine {
 
     pub fn set_local(&mut self, active: bool) -> Result<()> {
         if active {
+            ensure!(!self.local, "An audio device stream is already running");
             ensure!(
                 !self.browser_busy(Instant::now()),
                 "A browser stream owns voice conversion"
@@ -218,6 +424,22 @@ impl Engine {
         let (samples, volume) = model
             .convert(audio, input_rate, output_rate, self.settings)
             .map_err(|error| ("Exception", format!("{error:#}")))?;
+        if self
+            .recorder
+            .as_ref()
+            .is_some_and(|recorder| recorder.rates() != (input_rate, output_rate))
+        {
+            drop(self.recorder.take());
+            self.recorder = Some(
+                Recorder::new((input_rate, output_rate))
+                    .map_err(|error| ("Exception", format!("{error:#}")))?,
+            );
+        }
+        if let Some(recorder) = &mut self.recorder {
+            recorder
+                .write(audio, &samples)
+                .map_err(|error| ("Exception", format!("{error:#}")))?;
+        }
         Ok(Converted {
             samples,
             volume,
@@ -228,7 +450,7 @@ impl Engine {
     pub fn update(&mut self, key: &str, value: &str) -> Result<()> {
         match key {
             "passThrough" => {
-                self.pass_through = value.parse()?;
+                self.pass_through = flag(value)?;
                 self.source = None;
             }
             "inputSampleRate" => self.input_rate = bounded(value, 8_000_u32, 192_000)?,
@@ -242,71 +464,80 @@ impl Engine {
             "silentThreshold" => self.settings.silence_db = bounded(value, -120.0, 0.0)?,
             "crossFadeOverlapSize" => self.settings.overlap_seconds = bounded(value, 0.0, 0.25)?,
             "extraConvertSize" => self.settings.context_seconds = bounded(value, 0.0, 3.0)?,
+            "useONNX" => self.use_onnx = flag(value)?,
+            "forceFp32" => self.force_fp32 = flag(value)?,
+            "disableJit" => self.disable_jit = flag(value)?,
+            "silenceFront" => self.settings.silence_front = flag(value)?,
+            "f0Detector" => {
+                ModelPaths::default().configured(Some(value), false)?;
+                self.pitch_detector = Some(value.to_owned());
+            }
+            "recordIO" => self.set_recording(flag(value)?)?,
             "version" => {}
-            _ => anyhow::bail!("Unsupported setting: {key}"),
+            _ => self.server_audio.update(key, value)?,
         }
         Ok(())
     }
 
     pub fn info(&self) -> Value {
-        let slots: Vec<_> = (0_u32..20)
-            .map(|slot| {
-                let Some(paths) = self.slots.get(&slot) else {
-                    return json!({"slotIndex": slot, "voiceChangerType": null});
-                };
-                let file = paths
-                    .voice
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or_default();
-                let name = paths
-                    .voice
-                    .file_stem()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or_default();
-                let index = paths
-                    .index
-                    .as_deref()
-                    .and_then(|path| path.file_name())
-                    .and_then(|name| name.to_str())
-                    .unwrap_or_default();
-                let mut info = json!({
-                    "slotIndex": slot, "name": name, "modelFile": file, "indexFile": index,
-                    "voiceChangerType": "RVC", "isONNX": true, "iconFile": "",
-                    "defaultTune": 0, "defaultFormantShift": 0.0, "defaultIndexRatio": 0.0,
-                    "defaultProtect": 0.5, "speakers": {"0": "0"}, "embedder": "hubert_base",
-                });
-                if self.selected_slot == Some(slot)
-                    && let Some(model) = &self.model
-                {
-                    let (rate, channels, layer, pitch, version) = model.details();
-                    info["samplingRate"] = json!(rate);
-                    info["embChannels"] = json!(channels);
-                    info["embOutputLayer"] = json!(layer);
-                    info["f0"] = json!(pitch);
-                    info["version"] = json!(version);
-                }
-                info
+        let slots: Vec<_> = (0..SLOT_COUNT)
+            .map(|id| {
+                self.slots
+                    .get(&id)
+                    .map_or_else(|| slots::empty(id), |slot| slot.info.clone())
             })
             .collect();
-        json!({
-            "status": "OK", "version": "v1", "sampleModels": [], "modelSlots": slots,
+        let mut data = json!({
+            "status": "OK", "version": "v1", "sampleModels": self.sample_models, "modelSlots": slots,
             "modelSlotIndex": self.selected_slot.map_or(-1, i64::from),
             "inputSampleRate": self.input_rate, "outputSampleRate": self.output_rate,
-            "serverReadChunkSize": self.chunk_size, "passThrough": self.pass_through, "recordIO": 0,
-            "enableServerAudio": u8::from(self.local), "serverAudioStated": u8::from(self.local),
-            "serverInputAudioDevices": [], "serverOutputAudioDevices": [], "gpus": [],
-            "gpu": if self.backend == Backend::Cpu { -1 } else { 0 },
-            "f0Detector": self.model.as_ref().and_then(Model::pitch_name).unwrap_or("rmvpe_onnx"),
+            "serverReadChunkSize": self.chunk_size, "passThrough": self.pass_through, "recordIO": u8::from(self.recorder.is_some()),
+            "serverAudioStated": u8::from(self.local),
+            "serverAudioInputDevices": self.server_audio.input_devices, "serverAudioOutputDevices": self.server_audio.output_devices,
+            "gpus": self.gpus,
+            "gpu": self.backend.gpu(), "forceFp32": u8::from(self.force_fp32), "disableJit": u8::from(self.disable_jit),
+            "f0Detector": self.pitch_detector.as_deref().or_else(|| self.model.as_ref().and_then(Model::pitch_name)).unwrap_or("rmvpe_onnx"),
+            "voiceChangerParams": {"model_dir": "/model_dir"},
             "tran": self.settings.transpose, "dstId": self.settings.speaker,
             "formantShift": self.settings.formant, "silentThreshold": self.settings.silence_db,
             "crossFadeOverlapSize": self.settings.overlap_seconds, "extraConvertSize": self.settings.context_seconds,
-            "indexRatio": self.settings.index_ratio, "protect": self.settings.protect, "silenceFront": 0, "useONNX": 1,
-        })
+            "indexRatio": self.settings.index_ratio, "protect": self.settings.protect, "silenceFront": u8::from(self.settings.silence_front), "useONNX": u8::from(self.use_onnx),
+        });
+        for (key, value) in self.server_audio.info() {
+            data[&key] = value;
+        }
+        if self.local {
+            data["enableServerAudio"] = json!(1);
+        }
+        data
+    }
+
+    pub fn recording(&self) -> bool {
+        self.recorder.is_some()
+    }
+
+    pub fn set_recording(&mut self, active: bool) -> Result<()> {
+        if active == self.recording() {
+            return Ok(());
+        }
+        self.recorder = if active {
+            Some(Recorder::new((self.input_rate, self.output_rate))?)
+        } else {
+            None
+        };
+        Ok(())
     }
 }
 
-fn bounded<T>(value: &str, min: T, max: T) -> Result<T>
+pub fn flag(value: &str) -> Result<bool> {
+    match value {
+        "true" | "True" | "1" | "on" => Ok(true),
+        "false" | "False" | "0" | "off" => Ok(false),
+        _ => anyhow::bail!("Invalid flag: {value}"),
+    }
+}
+
+pub fn bounded<T>(value: &str, min: T, max: T) -> Result<T>
 where
     T: std::str::FromStr + PartialOrd,
     T::Err: std::error::Error + Send + Sync + 'static,

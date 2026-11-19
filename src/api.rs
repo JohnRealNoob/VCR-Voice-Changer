@@ -24,7 +24,7 @@ use socketioxide::{
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
-use crate::engine::{Converted, SharedEngine, Source, StreamError};
+use crate::engine::{Converted, SharedEngine, Source, Stats, StreamError};
 
 #[derive(Deserialize)]
 struct AudioRequest(f64, ByteBuf, #[serde(default)] Option<String>);
@@ -35,7 +35,7 @@ struct AudioResponse {
     audio: ByteBuf,
     perf: [f64; 3],
     vol: f32,
-    ping: i64,
+    ping: f64,
     #[serde(rename = "sendTimestamp")]
     send_timestamp: i64,
 }
@@ -49,8 +49,8 @@ fn time_ms() -> i64 {
         .as_millis() as i64
 }
 
-fn ping(received: i64, sent: f64) -> i64 {
-    received.saturating_sub(sent.round() as i64)
+fn ping(received: i64, sent: f64) -> f64 {
+    received as f64 - sent
 }
 
 async fn convert(
@@ -124,9 +124,9 @@ async fn rest_audio(State(engine): State<SharedEngine>, bytes: Bytes) -> Respons
     }
 }
 
-async fn set_stream(State(engine): State<SharedEngine>, form: Multipart) -> Response {
+async fn set_stream(State(engine): State<SharedEngine>, request: Request) -> Response {
     let result = async {
-        let fields = fields(form).await?;
+        let fields = fields(request).await?;
         let stream = Uuid::parse_str(field(&fields, "stream_id")?)?;
         let active = match field(&fields, "active")? {
             "true" | "1" => true,
@@ -151,62 +151,34 @@ async fn info(State(engine): State<SharedEngine>) -> Json<Value> {
     Json(engine.lock().unwrap().info())
 }
 
-async fn settings(State(engine): State<SharedEngine>, form: Multipart) -> Response {
-    let result = async {
-        let fields = fields(form).await?;
-        let key = field(&fields, "key")?;
-        let value = field(&fields, "val")?;
-        if key == "modelSlotIndex" {
-            let slot = value.parse::<u32>()?;
-            let (paths, backend) = {
-                let state = engine.lock().unwrap();
-                (
-                    state
-                        .slots
-                        .get(&slot)
-                        .cloned()
-                        .ok_or_else(|| anyhow::anyhow!("Model slot {slot} is empty"))?,
-                    state.backend,
-                )
-            };
-            let model = tokio::task::spawn_blocking({
-                let paths = paths.clone();
-                move || paths.open(backend)
-            })
-            .await??;
-            engine
-                .lock()
-                .unwrap()
-                .change_model(paths, backend, model, Some(slot));
-        } else {
-            engine.lock().unwrap().update(key, value)?;
-        }
-        Ok::<_, anyhow::Error>(engine.lock().unwrap().info())
+pub async fn fields(request: Request) -> anyhow::Result<Vec<(String, String)>> {
+    use axum::extract::FromRequest;
+    let urlencoded = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(';').next() == Some("application/x-www-form-urlencoded"));
+    if urlencoded {
+        let bytes = Bytes::from_request(request, &()).await?;
+        return Ok(serde_urlencoded::from_bytes(&bytes)?);
     }
-    .await;
-    match result {
-        Ok(info) => Json(info).into_response(),
-        Err(error) => bad_request(error),
-    }
-}
-
-async fn fields(mut form: Multipart) -> anyhow::Result<Vec<(String, String)>> {
+    let mut multipart = Multipart::from_request(request, &()).await?;
     let mut fields = Vec::new();
-    while let Some(field) = form.next_field().await? {
+    while let Some(field) = multipart.next_field().await? {
         let name = field.name().unwrap_or_default().to_owned();
         fields.push((name, field.text().await?));
     }
     Ok(fields)
 }
 
-fn field<'a>(fields: &'a [(String, String)], name: &str) -> anyhow::Result<&'a str> {
+pub fn field<'a>(fields: &'a [(String, String)], name: &str) -> anyhow::Result<&'a str> {
     fields
         .iter()
         .find_map(|(key, value)| (key == name).then_some(value.as_str()))
         .ok_or_else(|| anyhow::anyhow!("Missing form field: {name}"))
 }
 
-fn bad_request(error: anyhow::Error) -> Response {
+pub fn bad_request(error: anyhow::Error) -> Response {
     (
         StatusCode::BAD_REQUEST,
         Json(json!({"status": "error", "message": error.to_string()})),
@@ -214,7 +186,7 @@ fn bad_request(error: anyhow::Error) -> Response {
         .into_response()
 }
 
-fn filename(path: &str) -> anyhow::Result<&str> {
+pub fn filename(path: &str) -> anyhow::Result<&str> {
     let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
     let stem = name
         .split('.')
@@ -267,7 +239,13 @@ async fn upload(mut form: Multipart) -> Response {
                 .ok_or_else(|| anyhow::anyhow!("Missing filename"))?,
         )?;
         anyhow::ensure!(wrote_file, "Missing file");
-        tokio::fs::rename(&temporary, folder.join(name)).await?;
+        let from = temporary.clone();
+        let to = folder.join(name);
+        tokio::task::spawn_blocking(move || {
+            let _guard = crate::management::MODEL_OPERATIONS.lock().unwrap();
+            std::fs::rename(from, to)
+        })
+        .await??;
         Ok::<_, anyhow::Error>(Json(
             json!({"status": "OK", "msg": format!("Uploaded {name}")}),
         ))
@@ -282,74 +260,55 @@ async fn upload(mut form: Multipart) -> Response {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LoadParams {
-    slot: u32,
-    #[serde(default)]
-    is_sample_mode: bool,
-    files: Vec<UploadFile>,
-}
-
-#[derive(Deserialize)]
-struct UploadFile {
-    kind: String,
-    name: String,
-}
-
-async fn load_model(State(engine): State<SharedEngine>, form: Multipart) -> Response {
-    let result = async {
-        let fields = fields(form).await?;
-        let params: LoadParams = serde_json::from_str(field(&fields, "params")?)?;
-        anyhow::ensure!(params.slot < 20, "Model slot is out of range");
-        anyhow::ensure!(
-            !params.is_sample_mode,
-            "Sample model downloads are unavailable"
-        );
-        let voice = params
-            .files
-            .iter()
-            .find(|file| file.kind == "rvcModel")
-            .ok_or_else(|| anyhow::anyhow!("Missing RVC model file"))?;
-        let voice = Path::new("uploads").join(filename(&voice.name)?);
-        let index = params
-            .files
-            .iter()
-            .find(|file| file.kind == "rvcIndex")
-            .map(|file| filename(&file.name).map(|name| Path::new("uploads").join(name)))
-            .transpose()?;
-        let (mut paths, backend) = {
-            let state = engine.lock().unwrap();
-            let paths = state.paths.clone().unwrap_or_default();
-            (paths, state.backend)
-        };
-        paths.voice = voice;
-        paths.index = index;
-        let model = tokio::task::spawn_blocking({
-            let paths = paths.clone();
-            move || paths.open(backend)
-        })
-        .await??;
-        let mut state = engine.lock().unwrap();
-        state.slots.insert(params.slot, paths.clone());
-        state.change_model(paths, backend, model, Some(params.slot));
-        Ok::<_, anyhow::Error>(state.info())
-    }
-    .await;
-    match result {
-        Ok(info) => Json(info).into_response(),
-        Err(error) => bad_request(error),
-    }
-}
-
 pub fn router(engine: SharedEngine) -> Router {
     let (layer, io) = SocketIo::builder()
         .with_parser(ParserConfig::msgpack())
         .max_payload(512 * 1024)
         .build_layer();
     let socket_engine = engine.clone();
+    let latest = std::sync::Arc::new(std::sync::Mutex::new(None));
     io.ns("/test", async move |socket: SocketRef| {
         let engine = socket_engine.clone();
+        let mut statistics = engine.lock().unwrap().local_stats.subscribe();
+        let id = socket.id;
+        *latest.lock().unwrap() = Some(id);
+        let (disconnect, mut stopped) = tokio::sync::watch::channel(false);
+        let disconnected = latest.clone();
+        socket.on_disconnect(move || async move {
+            let mut active = disconnected.lock().unwrap();
+            if *active == Some(id) {
+                *active = None;
+            }
+            let _ = disconnect.send(true);
+        });
+        tokio::spawn({
+            let socket = socket.clone();
+            let latest = latest.clone();
+            async move {
+                loop {
+                    let item = tokio::select! {
+                        _ = stopped.changed() => break,
+                        item = statistics.recv() => item,
+                    };
+                    let item = match item {
+                        Ok(value) => value,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
+                    if *latest.lock().unwrap() == Some(id) {
+                        let result = match item {
+                            Stats::Conversion(volume, timings) => {
+                                socket.emit("server_stats", &((volume, timings),))
+                            }
+                            Stats::Error(error) => socket.emit("error", &(error,)),
+                        };
+                        if result.is_err() && !socket.connected() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
         socket.on(
             "request_message",
             move |socket: SocketRef, Data((request,)): Data<(AudioRequest,)>| {
@@ -389,16 +348,37 @@ pub fn router(engine: SharedEngine) -> Router {
             get(|| async { Json(json!({"result": "Index"})) }),
         )
         .route("/info", get(info))
-        .route("/edition", get(|| async { "rust" }))
-        .route("/version", get(|| async { env!("CARGO_PKG_VERSION") }))
+        .route(
+            "/edition",
+            get(|| async {
+                tokio::fs::read_to_string("edition.txt")
+                    .await
+                    .unwrap_or_else(|_| "-".into())
+            }),
+        )
+        .route(
+            "/version",
+            get(|| async {
+                tokio::fs::read_to_string("version.txt")
+                    .await
+                    .unwrap_or_else(|_| "Development".into())
+            }),
+        )
         .route("/stream", post(set_stream))
         .route("/test", post(rest_audio))
-        .route("/update_settings", post(settings))
+        .route("/update_settings", post(crate::management::settings))
         .route(
             "/upload_file",
             post(upload).layer(DefaultBodyLimit::max(512 * 1024 * 1024)),
         )
-        .route("/load_model", post(load_model))
+        .route("/load_model", post(crate::management::load))
+        .route("/onnx", get(crate::management::export))
+        .route("/merge_model", post(crate::management::merge))
+        .route("/update_model_default", post(crate::management::defaults))
+        .route("/update_model_info", post(crate::management::update_info))
+        .route("/upload_model_assets", post(crate::management::asset))
+        .route("/model_dir/{id}/{name}", get(crate::management::model_file))
+        .route("/tmp/{name}", get(crate::management::tmp_file))
         .with_state(engine)
         .layer(layer)
         .layer(middleware::from_fn(compatible_origin))

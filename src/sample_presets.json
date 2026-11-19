@@ -1,0 +1,433 @@
+{
+  "production": {
+    "catalogs": [
+      "samples_0004_t.json"
+    ],
+    "models": [
+      [
+        "Tsukuyomi-chan_t",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "Amitaro_t",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "KikotoMahiro_t",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "TokinaShigure_t",
+        {
+          "useIndex": false
+        }
+      ]
+    ]
+  },
+  "testAll": {
+    "catalogs": [
+      "test/test_official_v1_v2.json",
+      "test/test_ddpn_v1_v2.json"
+    ],
+    "models": [
+      [
+        "test-official-v1-f0-48k-l9-hubert_t",
+        {
+          "useIndex": true
+        }
+      ],
+      [
+        "test-official-v1-nof0-48k-l9-hubert_t",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-official-v2-f0-40k-l12-hubert_t",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-official-v2-nof0-40k-l12-hubert_t",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-official-v1-f0-48k-l9-hubert_o",
+        {
+          "useIndex": true
+        }
+      ],
+      [
+        "test-official-v1-nof0-48k-l9-hubert_o",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-official-v2-f0-40k-l12-hubert_o",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-official-v2-nof0-40k-l12-hubert_o",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v1-f0-48k-l9-hubert_t",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v1-nof0-48k-l9-hubert_t",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v2-f0-40k-l12-hubert_t",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v2-nof0-40k-l12-hubert_t",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v2-f0-40k-l12-hubert_jp_t",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v2-nof0-40k-l12-hubert_jp_t",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v1-f0-48k-l9-hubert_o",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v1-nof0-48k-l9-hubert_o",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v2-f0-40k-l12-hubert_o",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v2-nof0-40k-l12-hubert_o",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v2-f0-40k-l12-hubert_jp_o",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v2-nof0-40k-l12-hubert_jp_o",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-official-v1-f0-48k-l9-hubert_o_full",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-official-v1-nof0-48k-l9-hubert_o_full",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-official-v2-f0-40k-l12-hubert_o_full",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-official-v2-nof0-40k-l12-hubert_o_full",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v1-f0-48k-l9-hubert_o_full",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v1-nof0-48k-l9-hubert_o_full",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v2-f0-40k-l12-hubert_o_full",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v2-nof0-40k-l12-hubert_o_full",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v2-f0-40k-l12-hubert_jp_o_full",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v2-nof0-40k-l12-hubert_jp_o_full",
+        {
+          "useIndex": false
+        }
+      ]
+    ]
+  },
+  "testOfficial": {
+    "catalogs": [
+      "test/test_official_v1_v2.json",
+      "test/test_ddpn_v1_v2.json"
+    ],
+    "models": [
+      [
+        "test-official-v1-f0-48k-l9-hubert_t",
+        {
+          "useIndex": true
+        }
+      ],
+      [
+        "test-official-v1-nof0-48k-l9-hubert_t",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-official-v2-f0-40k-l12-hubert_t",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-official-v2-nof0-40k-l12-hubert_t",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-official-v1-f0-48k-l9-hubert_o",
+        {
+          "useIndex": true
+        }
+      ],
+      [
+        "test-official-v1-nof0-48k-l9-hubert_o",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-official-v2-f0-40k-l12-hubert_o",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-official-v2-nof0-40k-l12-hubert_o",
+        {
+          "useIndex": false
+        }
+      ]
+    ]
+  },
+  "testDDPNTorch": {
+    "catalogs": [
+      "test/test_official_v1_v2.json",
+      "test/test_ddpn_v1_v2.json"
+    ],
+    "models": [
+      [
+        "test-ddpn-v1-f0-48k-l9-hubert_t",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v1-nof0-48k-l9-hubert_t",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v2-f0-40k-l12-hubert_t",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v2-nof0-40k-l12-hubert_t",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v2-f0-40k-l12-hubert_jp_t",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v2-nof0-40k-l12-hubert_jp_t",
+        {
+          "useIndex": false
+        }
+      ]
+    ]
+  },
+  "testDDPNONNX": {
+    "catalogs": [
+      "test/test_official_v1_v2.json",
+      "test/test_ddpn_v1_v2.json"
+    ],
+    "models": [
+      [
+        "test-ddpn-v1-f0-48k-l9-hubert_o",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v1-nof0-48k-l9-hubert_o",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v2-f0-40k-l12-hubert_o",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v2-nof0-40k-l12-hubert_o",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v2-f0-40k-l12-hubert_jp_o",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v2-nof0-40k-l12-hubert_jp_o",
+        {
+          "useIndex": false
+        }
+      ]
+    ]
+  },
+  "testONNXFull": {
+    "catalogs": [
+      "test/test_official_v1_v2.json",
+      "test/test_ddpn_v1_v2.json"
+    ],
+    "models": [
+      [
+        "test-official-v1-f0-48k-l9-hubert_o_full",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-official-v1-nof0-48k-l9-hubert_o_full",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-official-v2-f0-40k-l12-hubert_o_full",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-official-v2-nof0-40k-l12-hubert_o_full",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v1-f0-48k-l9-hubert_o_full",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v1-nof0-48k-l9-hubert_o_full",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v2-f0-40k-l12-hubert_o_full",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v2-nof0-40k-l12-hubert_o_full",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v2-f0-40k-l12-hubert_jp_o_full",
+        {
+          "useIndex": false
+        }
+      ],
+      [
+        "test-ddpn-v2-nof0-40k-l12-hubert_jp_o_full",
+        {
+          "useIndex": false
+        }
+      ]
+    ]
+  }
+}

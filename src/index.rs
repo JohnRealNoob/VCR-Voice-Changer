@@ -10,6 +10,13 @@ pub struct Index {
     centroids: Vec<f32>,
     lists: Vec<Vec<f32>>,
     probes: usize,
+    metric: Metric,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Metric {
+    L2,
+    InnerProduct,
 }
 
 impl Index {
@@ -31,16 +38,21 @@ impl Index {
     fn parse(bytes: &[u8], dimensions: usize) -> Result<Self> {
         let mut reader = Reader(bytes);
         let format = reader.take(4)?;
-        let count = reader.header(dimensions)?;
+        let (count, metric) = reader.header(dimensions)?;
         ensure!(count > 0, "FAISS index is empty. Select the added index.");
         let index = match format {
-            b"IxF2" => {
+            b"IxF2" | b"IxFI" | b"IxFl" => {
+                ensure!(
+                    format == b"IxFl" || (format == b"IxF2") == (metric == Metric::L2),
+                    "FAISS flat index metric does not match its type"
+                );
                 let values = reader.flat_vectors(count, dimensions)?;
                 Self {
                     dimensions,
                     centroids: Vec::new(),
                     lists: vec![values],
                     probes: 1,
+                    metric,
                 }
             }
             b"IwFl" => {
@@ -51,11 +63,11 @@ impl Index {
                     "Invalid FAISS list or probe count"
                 );
                 ensure!(
-                    reader.take(4)? == b"IxF2",
+                    matches!(reader.take(4)?, b"IxF2" | b"IxFI" | b"IxFl"),
                     "Unsupported FAISS IVF quantizer"
                 );
                 ensure!(
-                    reader.header(dimensions)? == lists,
+                    reader.header(dimensions)? == (lists, metric),
                     "Invalid FAISS centroid count"
                 );
                 let centroids = reader.flat_vectors(lists, dimensions)?;
@@ -127,9 +139,10 @@ impl Index {
                     centroids,
                     lists: vectors,
                     probes,
+                    metric,
                 }
             }
-            _ => bail!("Unsupported FAISS index type. Use a flat L2 or IVF-Flat L2 index."),
+            _ => bail!("Unsupported FAISS index type. Use a flat or IVF-Flat index."),
         };
         ensure!(reader.0.is_empty(), "Unexpected trailing FAISS index data");
         Ok(index)
@@ -143,7 +156,7 @@ impl Index {
             for (number, center) in self.centroids.chunks_exact(self.dimensions).enumerate() {
                 retain_nearest(
                     &mut closest_lists,
-                    distance(query, center),
+                    self.metric.distance(query, center),
                     number,
                     self.probes,
                 );
@@ -152,10 +165,19 @@ impl Index {
         let mut closest = Vec::with_capacity(NEIGHBORS);
         for (_, list) in closest_lists {
             for vector in self.lists[list].chunks_exact(self.dimensions) {
-                retain_nearest(&mut closest, distance(query, vector), vector, NEIGHBORS);
+                retain_nearest(
+                    &mut closest,
+                    self.metric.distance(query, vector),
+                    vector,
+                    NEIGHBORS,
+                );
             }
         }
-        let Some(&(minimum, _)) = closest.first() else {
+        let Some(minimum) = closest
+            .iter()
+            .map(|(value, _)| value.abs())
+            .reduce(f32::min)
+        else {
             return;
         };
         let mut weights = [0.0; NEIGHBORS];
@@ -177,8 +199,13 @@ impl Index {
     }
 }
 
-fn distance(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum()
+impl Metric {
+    fn distance(self, a: &[f32], b: &[f32]) -> f32 {
+        match self {
+            Self::L2 => a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum(),
+            Self::InnerProduct => -a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>(),
+        }
+    }
 }
 
 fn retain_nearest<T>(results: &mut Vec<(f32, T)>, distance: f32, entry: T, limit: usize) {
@@ -211,7 +238,7 @@ impl<'a> Reader<'a> {
             .context("FAISS size is too large")
     }
 
-    fn header(&mut self, dimensions: usize) -> Result<usize> {
+    fn header(&mut self, dimensions: usize) -> Result<(usize, Metric)> {
         let width = u32::from_le_bytes(self.take(4)?.try_into().unwrap()) as usize;
         ensure!(
             width == dimensions,
@@ -220,11 +247,12 @@ impl<'a> Reader<'a> {
         let count = self.size()?;
         self.take(16)?;
         ensure!(self.take(1)?[0] == 1, "FAISS index is untrained");
-        ensure!(
-            self.take(4)? == 1_u32.to_le_bytes(),
-            "FAISS index must use the L2 metric"
-        );
-        Ok(count)
+        let metric = match self.take(4)? {
+            [0, 0, 0, 0] => Metric::InnerProduct,
+            [1, 0, 0, 0] => Metric::L2,
+            _ => bail!("FAISS index must use L2 or inner product"),
+        };
+        Ok((count, metric))
     }
 
     fn skip_vector(&mut self, stride: usize) -> Result<()> {

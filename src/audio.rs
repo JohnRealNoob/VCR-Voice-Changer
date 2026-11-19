@@ -3,17 +3,22 @@ use std::{
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
 use cpal::{
-    Device, FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
+    Device, FromSample, Sample, SampleFormat, SampleRate, SizedSample, Stream, StreamConfig,
+    SupportedStreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 
-use crate::engine::{SharedEngine, Source};
+use serde_json::{Value, json};
+
+use crate::engine::{SharedEngine, Source, Stats, bounded, flag};
 
 #[derive(Default)]
 pub struct Meter {
@@ -47,9 +52,253 @@ pub fn default_device(input: bool) -> Option<Device> {
     }
 }
 
+pub fn driver_name() -> &'static str {
+    #[cfg(windows)]
+    if crate::portaudio::configured() {
+        return "portaudio";
+    }
+    "cpal"
+}
+
+pub fn list_devices(input: bool) -> Vec<Value> {
+    #[cfg(windows)]
+    if crate::portaudio::configured() {
+        return crate::portaudio::api()
+            .and_then(|api| api.list(input))
+            .unwrap_or_default();
+    }
+    let Ok(devices) = devices(input) else {
+        return vec![];
+    };
+    devices.into_iter().enumerate().map(|(index, (name, device))| {
+        let rates = if input {
+            device.supported_input_configs().ok().map(|formats| formats.collect::<Vec<_>>())
+        } else {
+            device.supported_output_configs().ok().map(|formats| formats.collect::<Vec<_>>())
+        };
+        let channels = rates.iter().flatten().map(|format| format.channels()).max().unwrap_or(0);
+        let rates: Vec<_> = [8000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 192000].into_iter()
+            .filter(|&rate| rates.as_ref().is_some_and(|formats| formats.iter()
+                .any(|f| f.min_sample_rate().0 <= rate && rate <= f.max_sample_rate().0)))
+            .collect();
+        let default = if input { device.default_input_config() } else { device.default_output_config() };
+        json!({
+            "kind": if input { "audioinput" } else { "audiooutput" },
+            "index": index, "name": name, "hostAPI": cpal::default_host().id().name(), "available_samplerates": rates,
+            "maxInputChannels": if input { channels } else { 0 },
+            "maxOutputChannels": if input { 0 } else { channels },
+            "default_samplerate": default.map(|config| config.sample_rate().0).unwrap_or(0),
+        })
+    }).collect()
+}
+
+#[derive(Clone)]
+pub struct ServerAudio {
+    pub input_devices: Vec<Value>,
+    pub output_devices: Vec<Value>,
+    pub enabled: bool,
+    pub input_id: i32,
+    pub output_id: i32,
+    pub monitor_id: i32,
+    pub input_gain: f32,
+    pub output_gain: f32,
+    pub monitor_gain: f32,
+    pub rate: u32,
+    pub input_rate: u32,
+    pub output_rate: u32,
+    pub monitor_rate: u32,
+    pub exclusive: bool,
+    pub asio_input: i32,
+    pub asio_output: i32,
+}
+
+impl Default for ServerAudio {
+    fn default() -> Self {
+        Self {
+            input_devices: vec![],
+            output_devices: vec![],
+            enabled: false,
+            input_id: -1,
+            output_id: -1,
+            monitor_id: -1,
+            input_gain: 1.0,
+            output_gain: 1.0,
+            monitor_gain: 1.0,
+            rate: 44100,
+            input_rate: 44100,
+            output_rate: 44100,
+            monitor_rate: 44100,
+            exclusive: false,
+            asio_input: -1,
+            asio_output: -1,
+        }
+    }
+}
+
+impl ServerAudio {
+    pub fn update(&mut self, key: &str, value: &str) -> Result<()> {
+        match key {
+            "enableServerAudio" => self.enabled = flag(value)?,
+            "serverInputDeviceId" => self.input_id = bounded(value, -1, i32::MAX)?,
+            "serverOutputDeviceId" => self.output_id = bounded(value, -1, i32::MAX)?,
+            "serverMonitorDeviceId" => self.monitor_id = bounded(value, -1, i32::MAX)?,
+            "serverInputAudioGain" => self.input_gain = bounded(value, 0.0, 10.0)?,
+            "serverOutputAudioGain" => self.output_gain = bounded(value, 0.0, 10.0)?,
+            "serverMonitorAudioGain" => self.monitor_gain = bounded(value, 0.0, 10.0)?,
+            "serverAudioSampleRate" => {
+                self.rate = bounded(value, 8_000, 192_000)?;
+                self.input_rate = self.rate;
+                self.output_rate = self.rate;
+                self.monitor_rate = self.rate;
+            }
+            "serverInputAudioSampleRate" => self.input_rate = bounded(value, 8_000, 192_000)?,
+            "serverOutputAudioSampleRate" => self.output_rate = bounded(value, 8_000, 192_000)?,
+            "serverMonitorAudioSampleRate" => self.monitor_rate = bounded(value, 8_000, 192_000)?,
+            "exclusiveMode" => self.exclusive = flag(value)?,
+            "asioInputChannel" => self.asio_input = bounded(value, -1, i32::MAX)?,
+            "asioOutputChannel" => self.asio_output = bounded(value, -1, i32::MAX)?,
+            _ => bail!("Unsupported setting: {key}"),
+        }
+        Ok(())
+    }
+
+    pub fn info(&self) -> serde_json::Map<String, Value> {
+        let Value::Object(map) = json!({
+            "enableServerAudio": u8::from(self.enabled), "serverAudioSampleRate": self.rate,
+            "serverInputDeviceId": self.input_id, "serverOutputDeviceId": self.output_id,
+            "serverMonitorDeviceId": self.monitor_id, "serverInputAudioGain": self.input_gain,
+            "serverOutputAudioGain": self.output_gain, "serverMonitorAudioGain": self.monitor_gain,
+            "serverInputAudioSampleRate": self.input_rate, "serverOutputAudioSampleRate": self.output_rate,
+            "serverMonitorAudioSampleRate": self.monitor_rate, "exclusiveMode": u8::from(self.exclusive), "asioInputChannel": self.asio_input, "asioOutputChannel": self.asio_output,
+        }) else {
+            unreachable!()
+        };
+        map
+    }
+}
+
+type AudioCommand = (Option<bool>, mpsc::Sender<Result<()>>);
+
+#[derive(Clone)]
+pub struct Control(mpsc::Sender<AudioCommand>);
+
+impl Control {
+    pub fn set(&self, active: bool) -> Result<()> {
+        self.command(Some(active))
+    }
+
+    pub fn restart(&self) -> Result<()> {
+        self.command(None)
+    }
+
+    fn command(&self, active: Option<bool>) -> Result<()> {
+        let (response, result) = mpsc::channel();
+        self.0
+            .send((active, response))
+            .map_err(|_| anyhow!("Audio controller stopped"))?;
+        result.recv().context("Audio controller stopped")?
+    }
+}
+
+pub fn controller(engine: &SharedEngine) -> Result<Control> {
+    let engine = Arc::downgrade(engine);
+    let (send, receive) = mpsc::channel::<AudioCommand>();
+    thread::Builder::new()
+        .name("audio-controller".into())
+        .spawn(move || {
+            let mut live: Option<LiveAudio> = None;
+            loop {
+                match receive.recv_timeout(Duration::from_millis(250)) {
+                    Ok((active, response)) => {
+                        let Some(engine) = engine.upgrade() else {
+                            break;
+                        };
+                        let active = match active {
+                            Some(active) => active,
+                            None => {
+                                let active = live.is_some();
+                                drop(live.take());
+                                active
+                            }
+                        };
+                        let result = if active {
+                            if live.is_none() {
+                                start_server(&engine).map(|stream| live = Some(stream))
+                            } else {
+                                Ok(())
+                            }
+                        } else {
+                            live = None;
+                            Ok(())
+                        };
+                        let _ = response.send(result);
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if let Some(message) = live.as_ref().and_then(LiveAudio::take_error) {
+                            if let Some(engine) = engine.upgrade() {
+                                let _ = engine.lock().unwrap().local_stats.send(Stats::Error((
+                                    "ERR_GENERIC_SERVER_AUDIO_ERROR",
+                                    message,
+                                )));
+                            }
+                            live = None;
+                        }
+                    }
+                }
+            }
+        })?;
+    Ok(Control(send))
+}
+
+fn start_server(engine: &SharedEngine) -> Result<LiveAudio> {
+    let settings = engine.lock().unwrap().server_audio.clone();
+    anyhow::ensure!(settings.enabled, "Enable server audio before starting it");
+    #[cfg(windows)]
+    if crate::portaudio::configured() {
+        return LiveAudio::start_portaudio(engine.clone(), settings);
+    }
+    anyhow::ensure!(
+        !settings.exclusive && settings.asio_input == -1 && settings.asio_output == -1,
+        "Exclusive mode and ASIO channel selection require the Windows PortAudio library"
+    );
+    let choose = |index: i32, input: bool| -> Result<Device> {
+        if index == -1 {
+            return default_device(input).context("No default audio device");
+        }
+        devices(input)?
+            .into_iter()
+            .nth(index as usize)
+            .map(|(_, device)| device)
+            .context("Invalid audio device")
+    };
+    let input = choose(settings.input_id, true)?;
+    let output = choose(settings.output_id, false)?;
+    let monitor = (settings.monitor_id >= 0)
+        .then(|| choose(settings.monitor_id, false))
+        .transpose()?;
+    LiveAudio::start(
+        engine.clone(),
+        AudioRoute {
+            input: &input,
+            output: &output,
+            monitor: monitor.as_ref(),
+            settings,
+            use_live_gains: true,
+        },
+    )
+}
+
+pub struct AudioRoute<'a> {
+    pub input: &'a Device,
+    pub output: &'a Device,
+    pub monitor: Option<&'a Device>,
+    pub settings: ServerAudio,
+    pub use_live_gains: bool,
+}
+
 pub struct LiveAudio {
-    input: Option<Stream>,
-    output: Option<Stream>,
+    streams: Vec<LiveStream>,
     worker: Option<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
     capture: Capture,
@@ -57,21 +306,189 @@ pub struct LiveAudio {
     pub meter: Arc<Mutex<Meter>>,
 }
 
+enum LiveStream {
+    Cpal(Stream),
+    #[cfg(windows)]
+    PortAudio(Box<crate::portaudio::Stream>),
+}
+
+impl LiveStream {
+    fn play(&self) -> Result<()> {
+        match self {
+            Self::Cpal(stream) => Ok(stream.play()?),
+            #[cfg(windows)]
+            Self::PortAudio(stream) => stream.play(),
+        }
+    }
+}
+
 impl LiveAudio {
-    pub fn start(
+    pub fn take_error(&self) -> Option<String> {
+        if let Some(error) = self.meter.lock().unwrap().error.take() {
+            return Some(error);
+        }
+        #[cfg(windows)]
+        for stream in &self.streams {
+            if let LiveStream::PortAudio(stream) = stream {
+                match stream.active() {
+                    Ok(true) => {}
+                    Ok(false) => return Some("The PortAudio stream stopped".into()),
+                    Err(error) => return Some(error.to_string()),
+                }
+            }
+        }
+        None
+    }
+
+    pub fn start(engine: SharedEngine, route: AudioRoute<'_>) -> Result<Self> {
+        let AudioRoute {
+            input: input_device,
+            output: output_device,
+            monitor,
+            settings,
+            use_live_gains,
+        } = route;
+        let input = stream_format(input_device, true, settings.input_rate)?;
+        let output = stream_format(output_device, false, settings.output_rate)?;
+        let monitor = monitor
+            .map(|device| {
+                Ok::<_, anyhow::Error>((
+                    device,
+                    stream_format(device, false, settings.monitor_rate)?,
+                ))
+            })
+            .transpose()?;
+        let sample_rates = (
+            input.sample_rate().0,
+            output.sample_rate().0,
+            monitor.as_ref().map(|(_, format)| format.sample_rate().0),
+        );
+        Self::route(
+            engine,
+            settings,
+            use_live_gains,
+            sample_rates,
+            |_, capture, playback, monitor_queue, meter| {
+                let input_stream = match input.sample_format() {
+                    SampleFormat::F32 => {
+                        open_input::<f32>(input_device, &input.config(), capture, meter)
+                    }
+                    SampleFormat::I16 => {
+                        open_input::<i16>(input_device, &input.config(), capture, meter)
+                    }
+                    SampleFormat::U16 => {
+                        open_input::<u16>(input_device, &input.config(), capture, meter)
+                    }
+                    SampleFormat::I32 => {
+                        open_input::<i32>(input_device, &input.config(), capture, meter)
+                    }
+                    format => bail!("Unsupported input sample format: {format}"),
+                }?;
+                let output_stream = playback_stream(output_device, &output, playback, meter)?;
+                let mut streams = vec![
+                    LiveStream::Cpal(input_stream),
+                    LiveStream::Cpal(output_stream),
+                ];
+                if let Some(((device, format), queue)) = monitor.zip(monitor_queue) {
+                    streams.push(LiveStream::Cpal(playback_stream(
+                        device, &format, queue, meter,
+                    )?));
+                }
+                Ok(streams)
+            },
+        )
+    }
+
+    #[cfg(windows)]
+    pub fn start_portaudio(engine: SharedEngine, settings: ServerAudio) -> Result<Self> {
+        use crate::portaudio::{self, StreamOptions};
+
+        let api = portaudio::api()?;
+        let input = api.device(settings.input_id, true)?;
+        let output = api.device(settings.output_id, false)?;
+        let monitor = (settings.monitor_id >= 0)
+            .then(|| api.device(settings.monitor_id, false))
+            .transpose()?;
+        let rate = if settings.rate == 0 {
+            input.rate
+        } else {
+            settings.rate
+        };
+        let monitor_rate = monitor.as_ref().map(|device| {
+            if settings.monitor_rate == 0 {
+                device.rate
+            } else {
+                settings.monitor_rate
+            }
+        });
+        let exclusive = settings.exclusive;
+        let (input_channel, output_channel) = (settings.asio_input, settings.asio_output);
+        Self::route(
+            engine,
+            settings,
+            true,
+            (rate, rate, monitor_rate),
+            |frames, capture, playback, monitor_queue, _| {
+                let capture = capture.clone();
+                let playback = playback.clone();
+                let duplex = api.open(
+                    Some(input),
+                    output,
+                    StreamOptions {
+                        rate,
+                        frames,
+                        exclusive,
+                        input_channel,
+                        output_channel,
+                    },
+                    move |input, input_channels, output, output_channels| {
+                        queue_input(&capture, input, input_channels);
+                        queue_output(&playback, output, output_channels);
+                    },
+                )?;
+                let mut streams = vec![LiveStream::PortAudio(Box::new(duplex))];
+                if let Some(((monitor, queue), monitor_rate)) =
+                    monitor.zip(monitor_queue).zip(monitor_rate)
+                {
+                    let queue = queue.clone();
+                    let frames = (frames * monitor_rate as usize).div_ceil(rate as usize);
+                    let stream = api.open(
+                        None,
+                        monitor,
+                        StreamOptions {
+                            rate: monitor_rate,
+                            frames,
+                            exclusive,
+                            input_channel: -1,
+                            output_channel: -1,
+                        },
+                        move |_, _, output, channels| queue_output(&queue, output, channels),
+                    )?;
+                    streams.push(LiveStream::PortAudio(Box::new(stream)));
+                }
+                Ok(streams)
+            },
+        )
+    }
+
+    fn route(
         engine: SharedEngine,
-        input_device: &Device,
-        output_device: &Device,
-        gain: f32,
+        settings: ServerAudio,
+        use_live_gains: bool,
+        rates: (u32, u32, Option<u32>),
+        open: impl FnOnce(
+            usize,
+            &Capture,
+            &Playback,
+            Option<&Playback>,
+            &Arc<Mutex<Meter>>,
+        ) -> Result<Vec<LiveStream>>,
     ) -> Result<Self> {
-        let input = input_device
-            .default_input_config()
-            .context("Reading input device format")?;
-        let output = output_device
-            .default_output_config()
-            .context("Reading output device format")?;
-        let input_rate = input.sample_rate().0;
-        let output_rate = output.sample_rate().0;
+        let (input_rate, output_rate, monitor_rate) = rates;
+        anyhow::ensure!(
+            input_rate > 0 && output_rate > 0 && monitor_rate != Some(0),
+            "Invalid audio sample rate"
+        );
         let mut state = engine.lock().unwrap();
         let block = (state.chunk_size as usize * 128 * input_rate as usize / 48_000).max(1);
         let capture = Arc::new((
@@ -80,31 +497,25 @@ impl LiveAudio {
         ));
         let limit = (block * output_rate as usize).div_ceil(input_rate as usize) * 3;
         let playback = Arc::new(Mutex::new(VecDeque::with_capacity(limit)));
+        let monitor = monitor_rate.map(|rate| {
+            let limit = (block * rate as usize).div_ceil(input_rate as usize) * 3;
+            (
+                Arc::new(Mutex::new(VecDeque::with_capacity(limit))),
+                rate,
+                limit,
+            )
+        });
         let meter = Arc::new(Mutex::new(Meter::default()));
-        let input_stream = match input.sample_format() {
-            SampleFormat::F32 => open_input::<f32>(input_device, &input.config(), &capture, &meter),
-            SampleFormat::I16 => open_input::<i16>(input_device, &input.config(), &capture, &meter),
-            SampleFormat::U16 => open_input::<u16>(input_device, &input.config(), &capture, &meter),
-            SampleFormat::I32 => open_input::<i32>(input_device, &input.config(), &capture, &meter),
-            format => bail!("Unsupported input sample format: {format}"),
-        }?;
-        let output_stream = match output.sample_format() {
-            SampleFormat::F32 => {
-                open_output::<f32>(output_device, &output.config(), &playback, &meter)
-            }
-            SampleFormat::I16 => {
-                open_output::<i16>(output_device, &output.config(), &playback, &meter)
-            }
-            SampleFormat::U16 => {
-                open_output::<u16>(output_device, &output.config(), &playback, &meter)
-            }
-            SampleFormat::I32 => {
-                open_output::<i32>(output_device, &output.config(), &playback, &meter)
-            }
-            format => bail!("Unsupported output sample format: {format}"),
-        }?;
-        input_stream.play()?;
-        output_stream.play()?;
+        let streams = open(
+            block,
+            &capture,
+            &playback,
+            monitor.as_ref().map(|(queue, _, _)| queue),
+            &meter,
+        )?;
+        for stream in &streams {
+            stream.play()?;
+        }
         state.set_local(true)?;
         drop(state);
         let stop = Arc::new(AtomicBool::new(false));
@@ -132,25 +543,30 @@ impl LiveAudio {
                         audio.extend(input.drain(..block));
                         drop(input);
 
-                        let result = engine.lock().unwrap().convert(
-                            Source::Local,
-                            &audio,
-                            Some((input_rate, output_rate)),
-                        );
+                        let mut state = engine.lock().unwrap();
+                        let gains = if use_live_gains {
+                            &state.server_audio
+                        } else {
+                            &settings
+                        };
+                        let (input_gain, gain, monitor_gain) =
+                            (gains.input_gain, gains.output_gain, gains.monitor_gain);
+                        audio.iter_mut().for_each(|sample| *sample *= input_gain);
+                        let result =
+                            state.convert(Source::Local, &audio, Some((input_rate, output_rate)));
+                        let _ = state.local_stats.send(match &result {
+                            Ok(result) => Stats::Conversion(result.volume, result.performance),
+                            Err(error) => Stats::Error(error.clone()),
+                        });
+                        drop(state);
                         match result {
                             Ok(result) => {
-                                let mut queue = playback.lock().unwrap();
-                                let excess =
-                                    (queue.len() + result.samples.len()).saturating_sub(limit);
-                                let drop_frames = excess.min(queue.len());
-                                queue.drain(..drop_frames);
-                                queue.extend(
-                                    result
-                                        .samples
-                                        .into_iter()
-                                        .map(|sample| (sample * gain).clamp(-1.0, 1.0)),
-                                );
-                                drop(queue);
+                                enqueue(&playback, &result.samples, gain, limit);
+                                if let Some((queue, rate, limit)) = &monitor {
+                                    let monitor =
+                                        crate::dsp::resample(&result.samples, output_rate, *rate);
+                                    enqueue(queue, &monitor, monitor_gain, *limit);
+                                }
                                 let mut meter = meter.lock().unwrap();
                                 meter.volume = result.volume;
                                 meter.latency = result.performance[1];
@@ -165,8 +581,7 @@ impl LiveAudio {
         };
         match worker {
             Ok(worker) => Ok(Self {
-                input: Some(input_stream),
-                output: Some(output_stream),
+                streams,
                 worker: Some(worker),
                 stop,
                 capture,
@@ -183,8 +598,7 @@ impl LiveAudio {
 
 impl Drop for LiveAudio {
     fn drop(&mut self) {
-        drop(self.input.take());
-        drop(self.output.take());
+        self.streams.clear();
         {
             let _input = self.capture.0.lock().unwrap();
             self.stop.store(true, Ordering::Release);
@@ -195,6 +609,61 @@ impl Drop for LiveAudio {
         }
         let _ = self.engine.lock().unwrap().set_local(false);
     }
+}
+
+fn stream_format(device: &Device, input: bool, rate: u32) -> Result<SupportedStreamConfig> {
+    let default = if input {
+        device.default_input_config()?
+    } else {
+        device.default_output_config()?
+    };
+    if rate == 0 || default.sample_rate().0 == rate {
+        return Ok(default);
+    }
+    let formats = if input {
+        device.supported_input_configs()?.collect::<Vec<_>>()
+    } else {
+        device.supported_output_configs()?.collect::<Vec<_>>()
+    };
+    formats
+        .into_iter()
+        .filter_map(|format| format.try_with_sample_rate(SampleRate(rate)))
+        .max_by_key(|format| {
+            (
+                format.sample_format() == default.sample_format(),
+                format.channels() == default.channels(),
+            )
+        })
+        .with_context(|| format!("The device does not support {rate} Hz"))
+}
+
+fn playback_stream(
+    device: &Device,
+    format: &SupportedStreamConfig,
+    playback: &Playback,
+    meter: &Arc<Mutex<Meter>>,
+) -> Result<Stream> {
+    let config = format.config();
+    match format.sample_format() {
+        SampleFormat::F32 => open_output::<f32>(device, &config, playback, meter),
+        SampleFormat::I16 => open_output::<i16>(device, &config, playback, meter),
+        SampleFormat::U16 => open_output::<u16>(device, &config, playback, meter),
+        SampleFormat::I32 => open_output::<i32>(device, &config, playback, meter),
+        format => bail!("Unsupported output sample format: {format}"),
+    }
+}
+
+fn enqueue(playback: &Playback, samples: &[f32], gain: f32, limit: usize) {
+    let mut queue = playback.lock().unwrap();
+    let head = samples.len().saturating_sub(limit);
+    let samples = &samples[head..];
+    let excess = (queue.len() + samples.len()).saturating_sub(limit);
+    queue.drain(..excess);
+    queue.extend(
+        samples
+            .iter()
+            .map(|sample| (sample * gain).clamp(-1.0, 1.0)),
+    );
 }
 
 fn open_input<T>(
@@ -214,21 +683,7 @@ where
         .build_input_stream(
             config,
             move |data: &[T], _| {
-                if let Ok(mut queue) = capture.0.try_lock() {
-                    let frames = data.len() / channels;
-                    let excess = (queue.len() + frames).saturating_sub(queue.capacity());
-                    let discard = excess.min(queue.len());
-                    drop(queue.drain(..discard));
-                    for frame in data.chunks_exact(channels).skip(excess - discard) {
-                        let mono = frame
-                            .iter()
-                            .map(|sample| sample.to_sample::<f32>())
-                            .sum::<f32>()
-                            / channels as f32;
-                        queue.push_back(if mono.is_finite() { mono } else { 0.0 });
-                    }
-                    capture.1.notify_one();
-                }
+                queue_input(&capture, data, channels);
             },
             move |error| meter.lock().unwrap().error = Some(error.to_string()),
             None,
@@ -252,17 +707,45 @@ where
         .build_output_stream(
             config,
             move |data: &mut [T], _| {
-                let Ok(mut queue) = playback.try_lock() else {
-                    data.fill(T::EQUILIBRIUM);
-                    return;
-                };
-                for frame in data.chunks_mut(channels) {
-                    let sample = queue.pop_front().map_or(T::EQUILIBRIUM, T::from_sample);
-                    frame.fill(sample);
-                }
+                queue_output(&playback, data, channels);
             },
             move |error| meter.lock().unwrap().error = Some(error.to_string()),
             None,
         )
         .map_err(|error| anyhow!("Opening audio output: {error}"))
+}
+
+fn queue_input<T: Sample>(capture: &Capture, data: &[T], channels: usize)
+where
+    f32: FromSample<T>,
+{
+    if channels == 0 || data.is_empty() {
+        return;
+    }
+    if let Ok(mut queue) = capture.0.try_lock() {
+        let frames = data.len() / channels;
+        let excess = (queue.len() + frames).saturating_sub(queue.capacity());
+        let discard = excess.min(queue.len());
+        queue.drain(..discard);
+        for frame in data.chunks_exact(channels).skip(excess - discard) {
+            let mono = frame
+                .iter()
+                .map(|sample| sample.to_sample::<f32>())
+                .sum::<f32>()
+                / channels as f32;
+            queue.push_back(if mono.is_finite() { mono } else { 0.0 });
+        }
+        capture.1.notify_one();
+    }
+}
+
+fn queue_output<T: Sample + FromSample<f32>>(playback: &Playback, data: &mut [T], channels: usize) {
+    let Ok(mut queue) = playback.try_lock() else {
+        data.fill(T::EQUILIBRIUM);
+        return;
+    };
+    for frame in data.chunks_mut(channels) {
+        let sample = queue.pop_front().map_or(T::EQUILIBRIUM, T::from_sample);
+        frame.fill(sample);
+    }
 }

@@ -1,0 +1,854 @@
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Json,
+    body::Body,
+    extract::{Path as Param, Request, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
+use tokio_util::io::ReaderStream;
+use uuid::Uuid;
+
+use crate::{
+    api::{bad_request, field, fields, filename},
+    checkpoint::{Checkpoint, write_new},
+    engine::{ModelPaths, SharedEngine},
+    model::Backend,
+    rvc, samples,
+    slots::{SLOT_COUNT, Slot, Staging, atomic_write, is_onnx, is_redirect},
+};
+
+pub static MODEL_OPERATIONS: Mutex<()> = Mutex::new(());
+
+async fn run(action: impl FnOnce() -> Result<Value> + Send + 'static) -> Response {
+    match tokio::task::spawn_blocking(move || {
+        let _guard = MODEL_OPERATIONS.lock().unwrap();
+        action()
+    })
+    .await
+    {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(error)) => bad_request(error),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+    }
+}
+
+pub async fn settings(State(engine): State<SharedEngine>, request: Request) -> Response {
+    let form = match fields(request).await {
+        Ok(form) => form,
+        Err(error) => return bad_request(error),
+    };
+    run(move || {
+        let key = field(&form, "key")?;
+        let value = field(&form, "val")?;
+        match key {
+            "modelSlotIndex" => select_model(&engine, value.parse()?, true)?,
+            "serverAudioStated" => set_server_audio(&engine, crate::engine::flag(value)?)?,
+            "gpu" | "f0Detector" | "forceFp32" | "useONNX" => reconfigure(&engine, key, value)?,
+            _ => update_settings(&engine, key, value)?,
+        }
+        let state = engine.lock().unwrap();
+        Ok(state.info())
+    })
+    .await
+}
+
+fn set_server_audio(engine: &SharedEngine, enabled: bool) -> Result<()> {
+    let control = engine
+        .lock()
+        .unwrap()
+        .audio_control
+        .clone()
+        .context("Audio controller unavailable")?;
+    control.set(enabled)
+}
+
+pub fn select(engine: &SharedEngine, index: i64) -> Result<()> {
+    select_model(engine, index, false)
+}
+
+pub fn select_model(engine: &SharedEngine, index: i64, persist: bool) -> Result<()> {
+    if index == -1 {
+        let mut state = engine.lock().unwrap();
+        if persist {
+            state.save_settings_overrides([("modelSlotIndex", json!(-1))])?;
+        }
+        state.unload();
+        return Ok(());
+    }
+    let index = u32::try_from(index)?;
+    let (mut slot, backend, use_onnx) = {
+        let state = engine.lock().unwrap();
+        if state.selected_slot == Some(index) {
+            return Ok(());
+        }
+        let slot = state
+            .slots
+            .get(&index)
+            .cloned()
+            .with_context(|| format!("Model slot {index} is empty"))?;
+        (slot, state.backend, state.use_onnx)
+    };
+    if use_onnx && ensure_exported(&mut slot)? {
+        engine.lock().unwrap().slots.insert(index, slot.clone());
+    }
+    let paths = engine.lock().unwrap().inference_paths(&slot)?;
+    let model = paths.open(backend)?;
+    let mut state = engine.lock().unwrap();
+    let previous = state.settings;
+    state.apply_defaults(&slot);
+    if persist
+        && let Err(error) = state.save_settings_overrides([(
+            "modelSlotIndex",
+            json!(if slot.stored { i64::from(index) } else { -1 }),
+        )])
+    {
+        state.settings = previous;
+        return Err(error);
+    }
+    state.change_model(paths, backend, model, Some(index));
+    Ok(())
+}
+
+fn reconfigure(engine: &SharedEngine, key: &str, value: &str) -> Result<()> {
+    use crate::{engine::flag, model::Backend};
+
+    let (mut slot, direct, selected, mut backend, mut pitch, mut force_fp32, mut use_onnx) = {
+        let state = engine.lock().unwrap();
+        (
+            state
+                .selected_slot
+                .and_then(|index| state.slots.get(&index).cloned()),
+            state.paths.clone(),
+            state.selected_slot,
+            state.backend,
+            state.pitch_detector.clone(),
+            state.force_fp32,
+            state.use_onnx,
+        )
+    };
+    match key {
+        "gpu" => {
+            let gpu: i32 = value.parse()?;
+            backend = if gpu == -1 {
+                Backend::Cpu
+            } else {
+                ensure!(gpu >= 0, "Unknown GPU device");
+                let provider = if backend == Backend::Cpu {
+                    Backend::available_gpu()?
+                } else {
+                    backend
+                };
+                ensure!(
+                    provider != Backend::Cpu,
+                    "No GPU execution provider is available"
+                );
+                provider.device(gpu)
+            };
+        }
+        "f0Detector" => {
+            crate::engine::ModelPaths::default().configured(Some(value), false)?;
+            pitch = Some(value.into());
+        }
+        "forceFp32" => force_fp32 = flag(value)?,
+        "useONNX" => use_onnx = flag(value)?,
+        _ => unreachable!(),
+    }
+    if use_onnx
+        && let Some(slot) = &mut slot
+        && ensure_exported(slot)?
+        && let Some(index) = selected
+    {
+        engine.lock().unwrap().slots.insert(index, slot.clone());
+    }
+    let paths = slot
+        .as_ref()
+        .map(|slot| slot.inference_paths(use_onnx))
+        .or(direct);
+    let model = paths
+        .map(|paths| {
+            let paths = paths.configured(pitch.as_deref(), force_fp32)?;
+            let model = paths.open(backend)?;
+            Ok::<_, anyhow::Error>((paths, model))
+        })
+        .transpose()?;
+
+    let mut state = engine.lock().unwrap();
+    state.save_settings_overrides([
+        ("backend", json!(backend.name())),
+        ("gpu", json!(backend.gpu())),
+        ("f0Detector", json!(pitch)),
+        ("forceFp32", json!(u8::from(force_fp32))),
+        ("useONNX", json!(u8::from(use_onnx))),
+    ])?;
+    state.backend = backend;
+    state.pitch_detector = pitch;
+    state.force_fp32 = force_fp32;
+    state.use_onnx = use_onnx;
+    if let Some((paths, model)) = model {
+        state.change_model(paths, backend, model, selected);
+    }
+    Ok(())
+}
+
+fn update_settings(engine: &SharedEngine, key: &str, value: &str) -> Result<()> {
+    let restart_audio = matches!(
+        key,
+        "serverInputDeviceId"
+            | "serverOutputDeviceId"
+            | "serverMonitorDeviceId"
+            | "serverAudioSampleRate"
+            | "serverInputAudioSampleRate"
+            | "serverOutputAudioSampleRate"
+            | "serverMonitorAudioSampleRate"
+            | "serverReadChunkSize"
+            | "exclusiveMode"
+            | "asioInputChannel"
+            | "asioOutputChannel"
+    );
+    let (previous, control, enabled) = {
+        let mut state = engine.lock().unwrap();
+        let previous = (
+            state.settings,
+            state.input_rate,
+            state.output_rate,
+            state.chunk_size,
+            state.disable_jit,
+            state.server_audio.clone(),
+        );
+        state.update(key, value)?;
+        if matches!(key, "passThrough" | "recordIO") {
+            return Ok(());
+        }
+        if key == "enableServerAudio" || key == "serverAudioSampleRate" {
+            let rate = if state.server_audio.enabled || key == "serverAudioSampleRate" {
+                state.server_audio.rate
+            } else {
+                48_000
+            };
+            state.input_rate = rate;
+            state.output_rate = rate;
+        }
+        if let Err(error) = state.save_settings() {
+            (
+                state.settings,
+                state.input_rate,
+                state.output_rate,
+                state.chunk_size,
+                state.disable_jit,
+                state.server_audio,
+            ) = previous;
+            return Err(error);
+        }
+        (
+            previous,
+            state.audio_control.clone(),
+            state.server_audio.enabled,
+        )
+    };
+    if let Some(control) = control {
+        if key == "enableServerAudio" && !enabled {
+            control.set(false)?;
+        } else if restart_audio && let Err(error) = control.restart() {
+            {
+                let mut state = engine.lock().unwrap();
+                (
+                    state.settings,
+                    state.input_rate,
+                    state.output_rate,
+                    state.chunk_size,
+                    state.disable_jit,
+                    state.server_audio,
+                ) = previous;
+                state.save_settings()?;
+            }
+            let _ = control.set(true);
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LoadParams {
+    slot: u32,
+    #[serde(default)]
+    voice_changer_type: Option<String>,
+    #[serde(default)]
+    is_sample_mode: bool,
+    #[serde(default)]
+    sample_id: String,
+    #[serde(default)]
+    params: Value,
+    files: Vec<UploadFile>,
+}
+
+#[derive(Deserialize)]
+struct UploadFile {
+    kind: String,
+    name: String,
+    #[serde(default)]
+    dir: String,
+}
+
+pub async fn load(State(engine): State<SharedEngine>, request: Request) -> Response {
+    let form = match fields(request).await {
+        Ok(form) => form,
+        Err(error) => return bad_request(error),
+    };
+    run(move || {
+        let params: LoadParams = serde_json::from_str(field(&form, "params")?)?;
+        ensure!(
+            params.voice_changer_type.as_deref().unwrap_or("RVC") == "RVC",
+            "Unsupported voice changer type"
+        );
+        let (root, paths) = {
+            let state = engine.lock().unwrap();
+            (
+                state.model_root.clone(),
+                state.paths.clone().unwrap_or_default(),
+            )
+        };
+        let stage = Slot::prepare(&root, params.slot, &paths)?;
+        if params.is_sample_mode {
+            let slot = samples::stage(
+                &stage,
+                &params.sample_id,
+                params.params["useIndex"].as_bool().unwrap_or(false),
+            )?;
+            install(&engine, params.slot, stage, slot)?;
+        } else {
+            let (mut voice, mut index) = (None, None);
+            let mut accepted = Vec::new();
+            for file in &params.files {
+                let kind = match file.kind.as_str() {
+                    "rvcModel" => &mut voice,
+                    "rvcIndex" => &mut index,
+                    _ => anyhow::bail!("Invalid model file type"),
+                };
+                ensure!(kind.is_none(), "Duplicate {} file", file.kind);
+                let name = simple_filename(&file.name)?;
+                ensure!(
+                    !name.eq_ignore_ascii_case("params.json"),
+                    "Reserved model filename"
+                );
+                let source = uploaded(&file.dir, name)?;
+                let destination = stage.payload.join(name);
+                ensure!(!destination.exists(), "Duplicate model file name");
+                fs::copy(&source, &destination)?;
+                accepted.push(source);
+                *kind = Some(name);
+            }
+            let voice = voice.context("Missing RVC model file")?;
+            let slot = stage.candidate(voice, index)?;
+            install(&engine, params.slot, stage, slot)?;
+            for source in accepted {
+                let _ = fs::remove_file(source);
+            }
+        }
+        Ok(json!({"status": "OK"}))
+    })
+    .await
+}
+
+pub fn install(engine: &SharedEngine, index: u32, stage: Staging, mut slot: Slot) -> Result<()> {
+    let (active, backend, use_onnx) = {
+        let state = engine.lock().unwrap();
+        (
+            state.selected_slot == Some(index),
+            state.backend,
+            state.use_onnx,
+        )
+    };
+    let model = if active {
+        if use_onnx {
+            ensure_exported(&mut slot)?;
+        }
+        let prepared = engine.lock().unwrap().inference_paths(&slot)?;
+        Some(prepared.open(backend)?)
+    } else {
+        None
+    };
+    let slot = stage.commit(slot)?;
+    let mut state = engine.lock().unwrap();
+    if let Some(model) = model {
+        state.apply_defaults(&slot);
+        let paths = state.inference_paths(&slot)?;
+        state.change_model(paths, backend, model, Some(index));
+    }
+    state.slots.insert(index, slot);
+    Ok(())
+}
+
+pub fn install_local(
+    engine: &SharedEngine,
+    index: u32,
+    paths: &ModelPaths,
+    backend: Backend,
+) -> Result<()> {
+    let root = engine.lock().unwrap().model_root.clone();
+    let stage = Slot::prepare(&root, index, paths)?;
+    let copy = |path: &Path| -> Result<String> {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("Invalid model filename")?;
+        let name = simple_filename(name)?;
+        ensure!(
+            !name.eq_ignore_ascii_case("params.json"),
+            "Reserved model filename"
+        );
+        let destination = stage.payload.join(name);
+        ensure!(!destination.exists(), "Duplicate model filename");
+        fs::copy(path, destination)?;
+        Ok(name.to_owned())
+    };
+    let voice = copy(&paths.voice)?;
+    let faiss = paths.index.as_deref().map(copy).transpose()?;
+    let slot = stage.candidate(&voice, faiss.as_deref())?;
+    activate_install(engine, stage, slot, index, backend)
+}
+
+pub fn install_sample(
+    engine: &SharedEngine,
+    index: u32,
+    id: &str,
+    use_index: bool,
+    backend: Backend,
+) -> Result<()> {
+    let (root, assets) = {
+        let state = engine.lock().unwrap();
+        (
+            state.model_root.clone(),
+            state.paths.clone().unwrap_or_default(),
+        )
+    };
+    let stage = Slot::prepare(&root, index, &assets)?;
+    let slot = samples::stage(&stage, id, use_index)?;
+    activate_install(engine, stage, slot, index, backend)
+}
+
+fn activate_install(
+    engine: &SharedEngine,
+    stage: Staging,
+    mut slot: Slot,
+    index: u32,
+    backend: Backend,
+) -> Result<()> {
+    if engine.lock().unwrap().use_onnx {
+        ensure_exported(&mut slot)?;
+    }
+    let paths = engine.lock().unwrap().inference_paths(&slot)?;
+    let model = paths.open(backend)?;
+    let slot = stage.commit(slot)?;
+    let mut state = engine.lock().unwrap();
+    let paths = state.inference_paths(&slot)?;
+    state.apply_defaults(&slot);
+    state.slots.insert(index, slot);
+    state.change_model(paths, backend, model, Some(index));
+    state.save_settings()?;
+    Ok(())
+}
+
+pub async fn export(State(engine): State<SharedEngine>) -> Response {
+    run(move || {
+        let slot = {
+            let state = engine.lock().unwrap();
+            state
+                .selected_slot
+                .and_then(|index| state.slots.get(&index).cloned())
+        };
+        if let Some(slot) = slot.filter(|slot| slot.stored && !is_onnx(&slot.paths.voice)) {
+            let (index, destination) = export_slot(&slot)?;
+            let mut state = engine.lock().unwrap();
+            let slot = state.slots.get_mut(&index).context("Slot was removed")?;
+            slot.update_info(export_fields(slot, &destination))?;
+        }
+        Ok(Value::Null)
+    })
+    .await
+}
+
+fn export_slot(slot: &Slot) -> Result<(u32, PathBuf)> {
+    let destination = slot.paths.voice.with_extension("onnx");
+    let name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("Invalid ONNX export name")?;
+    ensure!(
+        ["indexFile", "iconFile"].into_iter().all(|key| {
+            !slot.info[key]
+                .as_str()
+                .is_some_and(|file| file.eq_ignore_ascii_case(name))
+        }),
+        "ONNX filename conflicts with a slot asset"
+    );
+    ensure!(!is_redirect(&destination)?, "Invalid ONNX export file");
+    atomic_write(&destination, &rvc::export(&slot.paths.voice)?)?;
+    Ok((
+        slot.info["slotIndex"]
+            .as_u64()
+            .context("Slot is missing an index")? as u32,
+        destination,
+    ))
+}
+
+fn export_fields(slot: &Slot, path: &Path) -> [(&'static str, Value); 2] {
+    [
+        (
+            "modelFileOnnx",
+            json!(path.file_name().and_then(|name| name.to_str())),
+        ),
+        (
+            "modelTypeOnnx",
+            json!(if slot.info["f0"] == true {
+                "onnxRVC"
+            } else {
+                "onnxRVCNono"
+            }),
+        ),
+    ]
+}
+
+fn ensure_exported(slot: &mut Slot) -> Result<bool> {
+    if !slot.stored || is_onnx(&slot.paths.voice) || is_onnx(&slot.inference_paths(true).voice) {
+        return Ok(false);
+    }
+    let (_, path) = export_slot(slot)?;
+    slot.update_info(export_fields(slot, &path))?;
+    Ok(true)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MergeRequest {
+    voice_changer_type: String,
+    files: Vec<MergeFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MergeFile {
+    slot_index: u32,
+    strength: f32,
+}
+
+pub async fn merge(State(engine): State<SharedEngine>, request: Request) -> Response {
+    let form = match fields(request).await {
+        Ok(form) => form,
+        Err(error) => return bad_request(error),
+    };
+    run(move || {
+        let request: MergeRequest = serde_json::from_str(field(&form, "request")?)?;
+        if request.voice_changer_type == "RVC" {
+            let inputs = {
+                let state = engine.lock().unwrap();
+                request
+                    .files
+                    .iter()
+                    .filter(|file| file.strength != 0.0)
+                    .map(|file| {
+                        let slot = state
+                            .slots
+                            .get(&file.slot_index)
+                            .with_context(|| format!("Slot {} is empty", file.slot_index))?;
+                        Ok((slot.paths.voice.clone(), file.strength))
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            };
+            let model = Checkpoint::merge(&inputs)?;
+            let root = Path::new("tmp");
+            fs::create_dir_all(root)?;
+            let temp = root.join(format!(".merge-{}", Uuid::new_v4()));
+            model.save_pytorch(&temp)?;
+            if let Err(error) = fs::rename(&temp, root.join("merged.pth")) {
+                let _ = fs::remove_file(temp);
+                return Err(error.into());
+            }
+        }
+        Ok(engine.lock().unwrap().info())
+    })
+    .await
+}
+
+pub async fn defaults(State(engine): State<SharedEngine>) -> Response {
+    run(move || {
+        let mut state = engine.lock().unwrap();
+        state.save_defaults()?;
+        Ok(state.info())
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct InfoRequest {
+    slot: Value,
+    key: String,
+    val: Value,
+}
+
+pub async fn update_info(State(engine): State<SharedEngine>, request: Request) -> Response {
+    let form = match fields(request).await {
+        Ok(form) => form,
+        Err(error) => return bad_request(error),
+    };
+    run(move || {
+        let update: InfoRequest = serde_json::from_str(field(&form, "newData")?)?;
+        let id = update
+            .slot
+            .as_i64()
+            .or_else(|| update.slot.as_str()?.parse().ok())
+            .context("Invalid model slot index")?;
+        ensure!(
+            matches!(
+                update.key.as_str(),
+                "name"
+                    | "description"
+                    | "credit"
+                    | "termsOfUseUrl"
+                    | "speakers"
+                    | "defaultTune"
+                    | "defaultFormantShift"
+                    | "defaultIndexRatio"
+                    | "defaultProtect"
+            ),
+            "Unsupported model metadata field"
+        );
+        let value = if update.key == "speakers" {
+            let parsed = match update.val.as_str() {
+                Some(value) => serde_json::from_str(value)?,
+                None => update.val,
+            };
+            ensure!(parsed.is_object(), "Speakers must be an object");
+            parsed
+        } else {
+            update.val
+        };
+        let mut state = engine.lock().unwrap();
+        if let Some(slot) = u32::try_from(id)
+            .ok()
+            .and_then(|id| state.slots.get_mut(&id))
+        {
+            slot.update_info([(update.key, value)])?;
+        }
+        Ok(state.info())
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct AssetRequest {
+    slot: u32,
+    file: String,
+    name: String,
+}
+
+pub async fn asset(State(engine): State<SharedEngine>, request: Request) -> Response {
+    let form = match fields(request).await {
+        Ok(form) => form,
+        Err(error) => return bad_request(error),
+    };
+    run(move || {
+        let params: AssetRequest = serde_json::from_str(field(&form, "params")?)?;
+        ensure!(params.name == "iconFile", "Unsupported model asset");
+        let name = simple_filename(&params.file)?;
+        let extension = Path::new(name)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        ensure!(
+            matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif"),
+            "Invalid asset format"
+        );
+        let source = uploaded("", name)?;
+        let mut state = engine.lock().unwrap();
+        let slot = state
+            .slots
+            .get_mut(&params.slot)
+            .filter(|slot| slot.stored)
+            .context("Slot has no model")?;
+        let dir = slot.paths.voice.parent().context("Invalid model slot")?;
+        let destination = dir.join(name);
+        ensure!(
+            !is_redirect(dir)? && !is_redirect(&destination)?,
+            "Invalid asset destination"
+        );
+        ensure!(
+            ["modelFile", "modelFileOnnx", "indexFile"]
+                .iter()
+                .all(|key| !slot.info[key]
+                    .as_str()
+                    .is_some_and(|value| value.eq_ignore_ascii_case(name))),
+            "Invalid asset filename"
+        );
+        ensure!(
+            fs::metadata(&source)?.len() <= 16 << 20,
+            "Model icon is too large"
+        );
+        let mut bytes = Vec::new();
+        fs::File::open(&source)?
+            .take((16 << 20) + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= 16 << 20, "Model icon is too large");
+        if destination.exists() {
+            atomic_write(&destination, &bytes)?;
+        } else {
+            write_new(&destination, &bytes)?;
+        }
+        slot.update_info([("iconFile", json!(name))])?;
+        let _ = fs::remove_file(source);
+        Ok(state.info())
+    })
+    .await
+}
+
+fn simple_filename(name: &str) -> Result<&str> {
+    let plain = filename(name)?;
+    ensure!(name == plain, "Invalid filename");
+    Ok(name)
+}
+
+fn uploaded(dir: &str, name: &str) -> Result<PathBuf> {
+    let root = fs::canonicalize("uploads")?;
+    let source = fs::canonicalize(root.join(dir).join(name))?;
+    ensure!(
+        source.starts_with(&root) && source.is_file(),
+        "Invalid uploaded file"
+    );
+    Ok(source)
+}
+
+pub async fn model_file(
+    State(engine): State<SharedEngine>,
+    Param((id, name)): Param<(u32, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if id >= SLOT_COUNT || simple_filename(&name).is_err() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let dir = engine.lock().unwrap().model_root.join(id.to_string());
+    if is_redirect(&dir).unwrap_or(true) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    serve_file(dir.join(name), &headers).await
+}
+
+pub async fn tmp_file(Param(name): Param<String>, headers: HeaderMap) -> Response {
+    if !matches!(name.as_str(), "merged.pth" | "in.wav" | "out.wav") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    serve_file(Path::new("tmp").join(name), &headers).await
+}
+
+async fn serve_file(path: PathBuf, headers: &HeaderMap) -> Response {
+    if is_redirect(&path).unwrap_or(true) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mime = match path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "json" => "application/json",
+        "wav" => "audio/wav",
+        _ => "application/octet-stream",
+    };
+    let Ok(mut file) = tokio::fs::File::open(path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(meta) = file.metadata().await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !meta.is_file() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let length = meta.len();
+    let mut status = StatusCode::OK;
+    let mut fields = vec![
+        (header::CONTENT_TYPE, mime.to_owned()),
+        (header::ACCEPT_RANGES, "bytes".to_owned()),
+    ];
+    let take = if let Some(range) = headers.get(header::RANGE) {
+        let Some((start, end)) = range
+            .to_str()
+            .ok()
+            .and_then(|value| byte_range(value, length))
+        else {
+            return (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [(header::CONTENT_RANGE, format!("bytes */{length}"))],
+            )
+                .into_response();
+        };
+        if file.seek(SeekFrom::Start(start)).await.is_err() {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        status = StatusCode::PARTIAL_CONTENT;
+        fields.push((
+            header::CONTENT_RANGE,
+            format!("bytes {start}-{end}/{length}"),
+        ));
+        end - start + 1
+    } else {
+        length
+    };
+    fields.push((header::CONTENT_LENGTH, take.to_string()));
+    let mut response = (
+        status,
+        Body::from_stream(ReaderStream::new(file.take(take))),
+    )
+        .into_response();
+    response.headers_mut().extend(
+        fields
+            .into_iter()
+            .map(|(key, value)| (key, value.parse().unwrap())),
+    );
+    response
+}
+
+fn byte_range(value: &str, length: u64) -> Option<(u64, u64)> {
+    let maximum = length.checked_sub(1)?;
+    let (start, end) = value.strip_prefix("bytes=")?.split_once('-')?;
+    if start.is_empty() {
+        let count: u64 = end.parse().ok()?;
+        return (count != 0).then(|| (length.saturating_sub(count), maximum));
+    }
+    let start = start.parse().ok()?;
+    let end = if end.is_empty() {
+        maximum
+    } else {
+        end.parse::<u64>().ok()?.min(maximum)
+    };
+    (start <= end).then_some((start, end))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::byte_range;
+
+    #[test]
+    fn serves_open_ended_and_suffix_ranges_for_wave_seeking() {
+        assert_eq!(byte_range("bytes=44-94", 100), Some((44, 94)));
+        assert_eq!(byte_range("bytes=44-", 100), Some((44, 99)));
+        assert_eq!(byte_range("bytes=-10", 100), Some((90, 99)));
+        assert_eq!(byte_range("bytes=100-", 100), None);
+        assert_eq!(byte_range("bytes=44-94,96-99", 100), None);
+    }
+}

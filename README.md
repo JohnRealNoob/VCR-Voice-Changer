@@ -1,42 +1,65 @@
-# Voice Changer for Windows
+# Voice Changer in Rust
 
-VC-RUST is a native desktop port of the local Voice Changer checkout at source revision `2d71b8e78c57a2895dd1e2460f93ebc851b22873`. The desktop app uses system audio devices and runs RVC inference through ONNX Runtime. Its loopback server also accepts the source client's MessagePack PCM16 stream over REST and Socket.IO.
+VC-RUST is a native desktop port of the Voice Changer checkout at source revision 2d71b8e78c57a2895dd1e2460f93ebc851b22873. The desktop app and loopback server share the same RVC conversion pipeline. The executable runs without Python, PyTorch, or Node.js.
 
-## Run on Windows
+## Windows setup
 
-Build with Rust 1.96 and the MSVC toolchain. Use a 64-bit ONNX Runtime build that supports API 24 or later. CUDA and DirectML require the corresponding ONNX Runtime build and its dependencies. [ONNX Runtime installation](https://onnxruntime.ai/docs/install/).
+Build with Rust 1.96 and the MSVC toolchain. Use a 64-bit ONNX Runtime build that provides API 18 or newer. Choose the CUDA or DirectML distribution when using that backend. You can reuse the inference assets and libraries from the original Windows package.
 
-```powershell
+~~~powershell
 $Source = 'C:\Users\nuttj\Projects\voice-changer\dist\windows-cuda\MMVCServerSIO'
 $env:ORT_DYLIB_PATH = Join-Path $Source '_internal\onnxruntime\capi\onnxruntime.dll'
 $env:VC_CONTENTVEC_PATH = Join-Path $Source 'pretrain\content_vec_500.onnx'
 $env:VC_PITCH_PATH = Join-Path $Source 'pretrain\rmvpe.onnx'
-cargo run --release --locked
-```
-
-Choose an exported RVC ONNX voice and load it. The pitch selector accepts RMVPE, FCPE, and CREPE ONNX models. Add the voice's matching FAISS index to use feature retrieval, then adjust **Index mix**. Select the microphone and output before starting. Pass-through is available for checking audio routing without model files.
-
-To use the source checkout's CUDA runtime, add its packaged CUDA and cuDNN DLL directory to the process path before starting the app. For DirectML, set `ORT_DYLIB_PATH` to a DirectML-enabled runtime with its companion DLLs available.
-
-```powershell
 $env:PATH = (Join-Path $Source '_internal\torch\lib') + ';' + $env:PATH
 cargo run --release --locked -- --backend cuda
-```
+~~~
 
-The FAISS reader supports 64-bit little-endian Flat L2 and IVF-Flat L2 indexes with a Flat L2 quantizer and in-memory inverted lists. The Rust search uses the index's stored probe count and the same eight-neighbor inverse-square weighting as the source pipeline. [FAISS index serialization](https://github.com/facebookresearch/faiss/blob/v1.12.0/faiss/impl/index_write.cpp).
+For CPU, use --backend cpu. For DirectML, point ORT_DYLIB_PATH at a DirectML-enabled build with its companion DLLs available and use --backend directml. Set VC_INFERENCE_THREADS to override the default of up to four CPU workers per session.
 
-Set `VC_INFERENCE_THREADS` to tune CPU worker count for your hardware. Each inference session defaults to up to four workers.
+If you have ONNX Runtime and need the original pretrained assets, run cargo run --release --locked -- --download-assets. The command verifies each download against the source project's xxHash128 values and stores it under pretrain. VC_CONTENTVEC_PATH and VC_PITCH_PATH can point to another location.
+
+### Desktop
+
+1. Select an RVC voice in .pth, .safetensors, or .onnx format and add its matching FAISS index if desired.
+2. Load the model, or install it in a numbered slot from **Model library**. The library also supports sample downloads, saving conversion defaults, editing model information, merging, and ONNX export.
+3. Select the microphone, output, and optional monitor. Adjust the conversion settings and start. **Pass-through** checks routing without loading a model.
+4. Enable **Record input and output** to write PCM16 WAVs to tmp/in.wav and tmp/out.wav.
+
+To use the Windows driver modes from the original package, set VC_PORTAUDIO_PATH to its _internal\_sounddevice_data\portaudio-binaries\libportaudio64bit-asio.dll. The desktop then shows the PortAudio device list, WASAPI exclusive mode, and ASIO channel selectors. A supported ASIO driver has to be installed for ASIO devices to appear. The default Windows audio path uses CPAL.
+
+The pitch picker accepts the original Torch ZIP or SafeTensors checkpoints and the matching ONNX models for CREPE Tiny, CREPE Full, RMVPE, and FCPE. VC_MODEL_DIR and VC_SETTINGS_PATH override model_dir and stored_setting.json. Existing RVC slot directories with params.json can be reused. VC_SAMPLE_MODE selects a source sample preset. Leaving it unset only loads the production catalog.
+
+### CLI
+
+~~~powershell
+cargo run --locked -- --server-only --model 'C:\Models\voice.pth' --index 'C:\Models\voice.index'
+cargo run --locked -- --model 'C:\Models\voice.pth' --export-onnx 'C:\Models\voice.onnx'
+cargo run --locked -- --model 'C:\Models\rmvpe.pt' --export-pitch-onnx 'C:\Models\rmvpe.onnx'
+cargo run --locked -- --merge 'C:\Models\merged.pth' 'C:\Models\a.pth' 3 'C:\Models\b.safetensors' 1
+~~~
+
+Merge weights are normalized. Use a .safetensors destination for SafeTensors output. The Rust encoder and decoder generate ONNX graphs directly from typed checkpoint weights. The FAISS reader supports little-endian Flat and IVF-Flat indexes with L2 or inner-product metrics and in-memory inverted lists. [FAISS serialization](https://github.com/facebookresearch/faiss/blob/v1.12.0/faiss/impl/index_write.cpp).
 
 ## Client API
 
-The desktop app listens on `127.0.0.1:18888`. Use `--server-only` for a headless instance or `--port` to select a different port. Loopback browser origins are accepted. Set `VC_ALLOWED_ORIGIN` to a trusted exact browser origin when serving an existing client from another host.
+The app listens on 127.0.0.1:18888. Use --port to choose a different port. VC_ALLOWED_ORIGIN permits one additional exact browser origin. The legacy audio client can use PCM16 MessagePack over REST /test or Socket.IO namespace /test. Device streams publish server_stats on that namespace.
 
-```powershell
-cargo run --locked -- --server-only --model 'C:\Models\voice.onnx' --index 'C:\Models\added_voice.index'
-```
+Model and configuration routes include /info, /edition, /version, /api/hello, /stream, /upload_file, /load_model, /update_settings, /onnx, /merge_model, /update_model_default, /update_model_info, and /upload_model_assets. Slot assets are served from /model_dir and generated WAVs and merges from /tmp. The management routes accept multipart and URL-encoded forms where the source accepts forms. Multipart is required for file uploads.
 
-Implemented client routes include `/api/hello`, `/info`, `/edition`, `/version`, `/stream`, `/test`, `/upload_file`, `/load_model`, and the supported subset of `/update_settings`. Socket.IO uses the `/test` namespace and the MessagePack parser. The same conversion state is shared by the native audio stream and the client API, with one active owner at a time.
+## macOS, Linux, and headless deployments
 
-## Port status
+The CI matrix builds Windows x64, Linux x64, and macOS for Intel and Apple Silicon. On Linux, the build needs the ALSA and window-system development headers listed in the workflow. macOS uses Core Audio. Linux can use the CPU, CUDA, or ROCm build of ONNX Runtime. ROCm requires an ONNX Runtime distribution that still includes the ROCm execution provider. [ONNX Runtime installation](https://onnxruntime.ai/docs/install/). [ROCm provider support](https://onnxruntime.ai/docs/execution-providers/ROCm-ExecutionProvider.html).
 
-This is the first Windows milestone. Full parity still requires direct PyTorch `.pth` and SafeTensors inference, model merging and ONNX export, PyTorch pitch extractors, persistent slots and settings, sample downloads, remaining management endpoints and statistics, audio recording and monitoring, and the source's remaining platforms and deployment workflows.
+Headless mode works with a local browser client or an SSH forward. Launch the server on its default loopback port and forward 18888 to that host. A Dockerfile is included for Linux headless deployments with a mounted runtime and model directory. The headless notebook has build and launch cells for Colab and Kaggle.
+
+~~~bash
+docker build -t vc-rust .
+docker run --rm --network host --user "$(id -u):$(id -g)" \
+  -v "$PWD:/data" -e ORT_DYLIB_PATH=/data/runtime/libonnxruntime.so \
+  vc-rust --server-only --model /data/voice.pth
+~~~
+
+## Verification and compatibility
+
+Windows smoke tests loaded the supplied Poru, Karu, and Evalia checkpoints with their matching FAISS indexes on CPU, CUDA, and DirectML respectively. The legacy REST and Socket.IO clients exchanged converted PCM16. Management tests verified slot persistence, ONNX export, a weighted PyTorch merge, and input/output WAV recordings. CPU conversion took longer than real time on the tested machine. Physical audio routing, macOS, Linux, and ROCm still require device or platform validation. The checkpoint reader supports PyTorch ZIP, legacy PyTorch stream files, and SafeTensors. Other FAISS structures, including compressed and on-disk indexes, are outside the native reader's current coverage.

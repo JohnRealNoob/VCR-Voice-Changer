@@ -6,11 +6,12 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use half::f16;
 use ort::{
-    ep::{CUDA, DirectML},
-    session::{Session, SessionInputValue},
+    ep::{CUDA, DirectML, ExecutionProvider, ROCm},
+    session::{Session, SessionInputValue, builder::SessionBuilder},
     value::{DynValue, Tensor, TensorElementType, ValueType},
 };
 use serde::Deserialize;
+use serde_json::{Value, json};
 
 use crate::{
     dsp::{Aligner, resample, rms},
@@ -24,20 +25,58 @@ const FEATURE_RATE: u32 = 16_000;
 pub enum Backend {
     #[default]
     Cpu,
-    Cuda,
-    DirectMl,
+    Cuda(i32),
+    DirectMl(i32),
+    Rocm(i32),
 }
 
 impl Backend {
     pub fn name(self) -> &'static str {
         match self {
             Self::Cpu => "CPU",
-            Self::Cuda => "CUDA",
-            Self::DirectMl => "DirectML",
+            Self::Cuda(_) => "CUDA",
+            Self::DirectMl(_) => "DirectML",
+            Self::Rocm(_) => "ROCm",
         }
     }
 
+    pub fn gpu(self) -> i32 {
+        match self {
+            Self::Cpu => -1,
+            Self::Cuda(id) | Self::DirectMl(id) | Self::Rocm(id) => id,
+        }
+    }
+
+    pub fn device(self, id: i32) -> Self {
+        match self {
+            Self::Cpu => Self::Cpu,
+            Self::Cuda(_) => Self::Cuda(id),
+            Self::DirectMl(_) => Self::DirectMl(id),
+            Self::Rocm(_) => Self::Rocm(id),
+        }
+    }
+
+    pub fn available_gpu() -> Result<Self> {
+        Self::initialize_runtime()?;
+        if CUDA::default().is_available()? {
+            return Ok(Self::Cuda(0));
+        }
+        if DirectML::default().is_available()? {
+            return Ok(Self::DirectMl(0));
+        }
+        if ROCm::default().is_available()? {
+            return Ok(Self::Rocm(0));
+        }
+        Ok(Self::Cpu)
+    }
+
     fn session(self, path: &Path) -> Result<Session> {
+        self.session_builder()?
+            .commit_from_file(path)
+            .with_context(|| format!("Opening {}", path.display()))
+    }
+
+    fn initialize_runtime() -> Result<()> {
         static RUNTIME: OnceLock<Result<(), String>> = OnceLock::new();
         RUNTIME.get_or_init(|| {
             let library = std::env::var_os("ORT_DYLIB_PATH").map_or_else(
@@ -47,7 +86,11 @@ impl Backend {
             ort::init_from(&library).map(|builder| { builder.commit(); }).map_err(|error| {
                 format!("Could not load ONNX Runtime from {}. Set ORT_DYLIB_PATH to a compatible runtime. {error}", library.display())
             })
-        }).as_ref().map_err(|message| anyhow::anyhow!("{message}"))?;
+        }).as_ref().map_err(|message| anyhow::anyhow!("{message}")).copied()
+    }
+
+    fn session_builder(self) -> Result<SessionBuilder> {
+        Self::initialize_runtime()?;
         let available = std::thread::available_parallelism().map_or(4, |count| count.get());
         let threads = match std::env::var("VC_INFERENCE_THREADS") {
             Ok(value) => value
@@ -64,20 +107,30 @@ impl Backend {
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         builder = match self {
             Self::Cpu => builder,
-            Self::Cuda => builder
-                .with_execution_providers([CUDA::default().build().error_on_failure()])
+            Self::Cuda(device) => builder
+                .with_execution_providers([CUDA::default()
+                    .with_device_id(device)
+                    .build()
+                    .error_on_failure()])
                 .map_err(|error| anyhow::anyhow!("{error}"))?,
-            Self::DirectMl => builder
+            Self::DirectMl(device) => builder
                 .with_parallel_execution(false)
                 .map_err(|error| anyhow::anyhow!("{error}"))?
                 .with_memory_pattern(false)
                 .map_err(|error| anyhow::anyhow!("{error}"))?
-                .with_execution_providers([DirectML::default().build().error_on_failure()])
+                .with_execution_providers([DirectML::default()
+                    .with_device_id(device)
+                    .build()
+                    .error_on_failure()])
+                .map_err(|error| anyhow::anyhow!("{error}"))?,
+            Self::Rocm(device) => builder
+                .with_execution_providers([ROCm::default()
+                    .with_device_id(device)
+                    .build()
+                    .error_on_failure()])
                 .map_err(|error| anyhow::anyhow!("{error}"))?,
         };
-        builder
-            .commit_from_file(path)
-            .with_context(|| format!("Opening {}", path.display()))
+        Ok(builder)
     }
 }
 
@@ -91,6 +144,7 @@ pub struct ConversionSettings {
     pub overlap_seconds: f32,
     pub index_ratio: f32,
     pub protect: f32,
+    pub silence_front: bool,
 }
 
 impl Default for ConversionSettings {
@@ -104,6 +158,7 @@ impl Default for ConversionSettings {
             overlap_seconds: 0.1,
             index_ratio: 0.0,
             protect: 0.5,
+            silence_front: false,
         }
     }
 }
@@ -116,7 +171,43 @@ struct Metadata {
     channels: usize,
     #[serde(rename = "embOutputLayer")]
     layer: Option<u32>,
-    version: String,
+}
+
+fn model_metadata(session: &Session) -> Result<Value> {
+    if let Some(metadata) = session.metadata()?.custom("metadata") {
+        return serde_json::from_str(&metadata).context("Invalid RVC model metadata");
+    }
+    let channels = session
+        .inputs()
+        .iter()
+        .find(|input| input.name() == "feats")
+        .and_then(|input| {
+            if let ValueType::Tensor { shape, .. } = input.dtype() {
+                shape.last().copied()
+            } else {
+                None
+            }
+        })
+        .filter(|&dim| matches!(dim, 256 | 768))
+        .unwrap_or(256);
+    let pitch = session.inputs().iter().any(|input| input.name() == "pitch");
+    Ok(json!({
+        "samplingRate": 48000, "embChannels": channels, "embOutputLayer": if channels == 256 { 9 } else { 12 },
+        "version": "2", "f0": pitch, "deprecated": true,
+    }))
+}
+
+pub fn describe_onnx(path: &Path) -> Result<Value> {
+    let session = Backend::Cpu.session(path)?;
+    ensure!(
+        session.inputs().iter().any(|input| input.name() == "feats")
+            && session
+                .outputs()
+                .iter()
+                .any(|output| output.name() == "audio"),
+        "Expected an RVC voice model"
+    );
+    model_metadata(&session)
 }
 
 struct Input {
@@ -141,7 +232,16 @@ struct MelInput {
 
 impl PitchExtractor {
     fn open(backend: Backend, file: &Path) -> Result<Self> {
-        let session = backend.session(file)?;
+        let (session, checkpoint) = if crate::slots::is_onnx(file) {
+            (backend.session(file)?, None)
+        } else {
+            let (kind, graph) = crate::pitch_models::export(file)
+                .with_context(|| format!("Building pitch graph from {}", file.display()))?;
+            (
+                backend.session_builder()?.commit_from_memory(&graph)?,
+                Some(kind),
+            )
+        };
         let mel = session.inputs().iter().find(|input| input.name() == "mel");
         let (name, mel) = if let Some(mel) = mel {
             let ValueType::Tensor { ty, shape, .. } = mel.dtype() else {
@@ -196,6 +296,7 @@ impl PitchExtractor {
                 None,
             )
         };
+        let name = checkpoint.map_or(name, crate::pitch_models::Kind::name);
         Ok(Self { session, name, mel })
     }
 
@@ -228,6 +329,7 @@ pub struct Model {
     pitch: Option<PitchExtractor>,
     index: Option<Index>,
     metadata: Metadata,
+    metadata_json: Value,
     voice_inputs: Vec<Input>,
     embedder_fp16: bool,
     history: Vec<f32>,
@@ -243,21 +345,27 @@ impl Model {
         pitch_file: Option<&Path>,
         index: Option<&Path>,
     ) -> Result<Self> {
-        ensure!(
-            voice
-                .extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("onnx")),
-            "This build requires an RVC ONNX model"
-        );
         ensure!(embedder.is_file(), "Select a ContentVec ONNX model");
-        let voice = backend.session(voice)?;
-        let metadata: Metadata = {
-            let model_metadata = voice.metadata()?;
-            let json = model_metadata
-                .custom("metadata")
-                .context("Missing RVC model metadata")?;
-            serde_json::from_str(&json).context("Invalid RVC model metadata")?
+        let extension = voice
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let voice = match extension.as_str() {
+            "onnx" => backend.session(voice)?,
+            "pth" | "safetensors" => {
+                let graph = crate::rvc::export(voice)
+                    .with_context(|| format!("Building RVC graph from {}", voice.display()))?;
+                backend
+                    .session_builder()?
+                    .commit_from_memory(&graph)
+                    .with_context(|| format!("Opening RVC graph from {}", voice.display()))?
+            }
+            _ => anyhow::bail!("Select an RVC .pth, .safetensors, or .onnx model"),
         };
+        let mut metadata_json = model_metadata(&voice)?;
+        let metadata: Metadata =
+            serde_json::from_value(metadata_json.clone()).context("Invalid RVC model metadata")?;
         ensure!(
             (16_000..=96_000).contains(&metadata.sample_rate),
             "Unsupported RVC model sample rate"
@@ -300,6 +408,7 @@ impl Model {
         let needs_pitch = voice_inputs
             .iter()
             .any(|input| matches!(input.name.as_str(), "pitch" | "pitchf"));
+        metadata_json["f0"] = json!(needs_pitch);
         let pitch = if needs_pitch {
             let path = pitch_file.context("This RVC model requires an ONNX pitch model")?;
             Some(PitchExtractor::open(backend, path)?)
@@ -325,6 +434,7 @@ impl Model {
             pitch,
             index,
             metadata,
+            metadata_json,
             voice_inputs,
             embedder_fp16,
             history: Vec::new(),
@@ -333,15 +443,8 @@ impl Model {
         })
     }
 
-    pub fn details(&self) -> (u32, usize, u32, bool, &str) {
-        let layer = self.metadata.layer.unwrap_or(9);
-        (
-            self.metadata.sample_rate,
-            self.metadata.channels,
-            layer,
-            self.pitch.is_some(),
-            &self.metadata.version,
-        )
+    pub fn metadata(&self) -> Value {
+        self.metadata_json.clone()
     }
 
     pub fn pitch_name(&self) -> Option<&'static str> {
@@ -421,7 +524,23 @@ impl Model {
         let formant_factor = 2_f32.powf(settings.formant / 12.0);
         let formant_length = (return_frames as f32 * formant_factor).ceil() as usize;
         let (pitch, pitchf) = if let Some(pitch) = &mut self.pitch {
-            let mut fine = pitch.predict(&self.history)?;
+            let front = if settings.silence_front {
+                let context = (settings.context_seconds * FEATURE_RATE as f32) as usize;
+                context
+                    .saturating_sub(5 * HOP)
+                    .min(self.history.len().saturating_sub(HOP))
+                    / HOP
+                    * HOP
+            } else {
+                0
+            };
+            let mut fine = pitch.predict(&self.history[front..])?;
+            if front > 0 {
+                let missing = frame_count.saturating_sub(fine.len());
+                let mut padded = vec![0.0; missing];
+                padded.extend(fine);
+                fine = padded;
+            }
             ensure!(
                 fine.len() >= frame_count,
                 "Pitch model returned too few frames"

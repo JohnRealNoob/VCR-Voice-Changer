@@ -1,4 +1,4 @@
-name: Windows
+name: Build and package
 
 on:
   push:
@@ -6,16 +6,48 @@ on:
 
 jobs:
   build:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            platform: windows-x64
+            binary: target/release/vc-rust.exe
+          - runner: ubuntu-22.04
+            platform: linux-x64
+            binary: target/release/vc-rust
+          - runner: macos-15-intel
+            platform: macos-x64
+            binary: target/release/vc-rust
+          - runner: macos-latest
+            platform: macos-arm64
+            binary: target/release/vc-rust
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          toolchain: 1.96.0
+          components: rustfmt, clippy
+      - name: Install Linux audio and window dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libudev-dev libxkbcommon-dev libwayland-dev
       - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --release --locked
+      - name: Assemble package
+        shell: bash
+        env:
+          VC_BINARY: ${{ matrix.binary }}
+        run: |
+          mkdir -p package
+          cp "$VC_BINARY" README.md LICENSE package/
+          printf 'rust\n' > package/edition.txt
+          printf '%s\n' "$GITHUB_REF_NAME" > package/version.txt
       - uses: actions/upload-artifact@v5
         with:
-          name: vc-rust-windows-x64
-          path: target/release/vc-rust.exe
+          name: vc-rust-${{ matrix.platform }}
+          path: package
