@@ -1,0 +1,632 @@
+use std::{
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
+
+use anyhow::{Context, Result, ensure};
+use half::f16;
+use ort::{
+    ep::{CUDA, DirectML},
+    session::{Session, SessionInputValue},
+    value::{DynValue, Tensor, TensorElementType, ValueType},
+};
+use serde::Deserialize;
+
+use crate::{
+    dsp::{Aligner, resample, rms},
+    index::Index,
+    mel::{BANDS, HOP, Spectrogram, Style},
+};
+
+const FEATURE_RATE: u32 = 16_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Backend {
+    #[default]
+    Cpu,
+    Cuda,
+    DirectMl,
+}
+
+impl Backend {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Cpu => "CPU",
+            Self::Cuda => "CUDA",
+            Self::DirectMl => "DirectML",
+        }
+    }
+
+    fn session(self, path: &Path) -> Result<Session> {
+        static RUNTIME: OnceLock<Result<(), String>> = OnceLock::new();
+        RUNTIME.get_or_init(|| {
+            let library = std::env::var_os("ORT_DYLIB_PATH").map_or_else(
+                || PathBuf::from(if cfg!(target_os = "windows") { "onnxruntime.dll" } else if cfg!(target_os = "macos") { "libonnxruntime.dylib" } else { "libonnxruntime.so" }),
+                PathBuf::from,
+            );
+            ort::init_from(&library).map(|builder| { builder.commit(); }).map_err(|error| {
+                format!("Could not load ONNX Runtime from {}. Set ORT_DYLIB_PATH to a compatible runtime. {error}", library.display())
+            })
+        }).as_ref().map_err(|message| anyhow::anyhow!("{message}"))?;
+        let available = std::thread::available_parallelism().map_or(4, |count| count.get());
+        let threads = match std::env::var("VC_INFERENCE_THREADS") {
+            Ok(value) => value
+                .parse::<usize>()
+                .context("Invalid VC_INFERENCE_THREADS value")?,
+            Err(_) => available.min(4),
+        };
+        ensure!(
+            (1..=64).contains(&threads),
+            "VC_INFERENCE_THREADS must be between 1 and 64"
+        );
+        let mut builder = Session::builder()?
+            .with_intra_threads(threads)
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        builder = match self {
+            Self::Cpu => builder,
+            Self::Cuda => builder
+                .with_execution_providers([CUDA::default().build().error_on_failure()])
+                .map_err(|error| anyhow::anyhow!("{error}"))?,
+            Self::DirectMl => builder
+                .with_parallel_execution(false)
+                .map_err(|error| anyhow::anyhow!("{error}"))?
+                .with_memory_pattern(false)
+                .map_err(|error| anyhow::anyhow!("{error}"))?
+                .with_execution_providers([DirectML::default().build().error_on_failure()])
+                .map_err(|error| anyhow::anyhow!("{error}"))?,
+        };
+        builder
+            .commit_from_file(path)
+            .with_context(|| format!("Opening {}", path.display()))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct ConversionSettings {
+    pub transpose: i32,
+    pub speaker: i64,
+    pub formant: f32,
+    pub silence_db: f32,
+    pub context_seconds: f32,
+    pub overlap_seconds: f32,
+    pub index_ratio: f32,
+    pub protect: f32,
+}
+
+impl Default for ConversionSettings {
+    fn default() -> Self {
+        Self {
+            transpose: 0,
+            speaker: 0,
+            formant: 0.0,
+            silence_db: -90.0,
+            context_seconds: 0.5,
+            overlap_seconds: 0.1,
+            index_ratio: 0.0,
+            protect: 0.5,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Metadata {
+    #[serde(rename = "samplingRate")]
+    sample_rate: u32,
+    #[serde(rename = "embChannels")]
+    channels: usize,
+    #[serde(rename = "embOutputLayer")]
+    layer: Option<u32>,
+    version: String,
+}
+
+struct Input {
+    name: String,
+    fp16: bool,
+    rank: usize,
+}
+
+struct PitchExtractor {
+    session: Session,
+    name: &'static str,
+    mel: Option<MelInput>,
+}
+
+struct MelInput {
+    spectrogram: Spectrogram,
+    threshold: f32,
+    fp16: bool,
+    threshold_fp16: bool,
+    minimum_samples: usize,
+}
+
+impl PitchExtractor {
+    fn open(backend: Backend, file: &Path) -> Result<Self> {
+        let session = backend.session(file)?;
+        let mel = session.inputs().iter().find(|input| input.name() == "mel");
+        let (name, mel) = if let Some(mel) = mel {
+            let ValueType::Tensor { ty, shape, .. } = mel.dtype() else {
+                anyhow::bail!("Pitch model mel input must be a tensor");
+            };
+            let (name, style, threshold) = match shape.as_ref() {
+                [1 | -1, bands, _] if *bands == BANDS as i64 => ("rmvpe_onnx", Style::Rmvpe, 0.05),
+                [1 | -1, _, bands] if *bands == BANDS as i64 => ("fcpe_onnx", Style::Fcpe, 0.006),
+                _ => anyhow::bail!("Unsupported pitch model mel shape"),
+            };
+            let threshold_input = session
+                .inputs()
+                .iter()
+                .find(|input| input.name() == "threshold")
+                .context("Missing pitch threshold input")?;
+            let threshold_fp16 = matches!(
+                threshold_input.dtype(),
+                ValueType::Tensor {
+                    ty: TensorElementType::Float16,
+                    ..
+                }
+            );
+            let mel = MelInput {
+                spectrogram: Spectrogram::new(style),
+                threshold,
+                fp16: *ty == TensorElementType::Float16,
+                threshold_fp16,
+                // RMVPE reflects into a multiple of 32 frames inside the graph.
+                minimum_samples: match style {
+                    Style::Rmvpe => 16 * HOP,
+                    Style::Fcpe => 0,
+                },
+            };
+            (name, Some(mel))
+        } else {
+            ensure!(
+                session
+                    .inputs()
+                    .iter()
+                    .any(|input| input.name() == "frames"),
+                "Unsupported pitch model input"
+            );
+            let full = file
+                .file_stem()
+                .is_some_and(|name| name.to_string_lossy().contains("full"));
+            (
+                if full {
+                    "crepe_full_onnx"
+                } else {
+                    "crepe_tiny_onnx"
+                },
+                None,
+            )
+        };
+        Ok(Self { session, name, mel })
+    }
+
+    fn predict(&mut self, audio: &[f32]) -> Result<Vec<f32>> {
+        if let Some(mel) = &self.mel {
+            let mut padded;
+            let input = if audio.len() < mel.minimum_samples {
+                padded = vec![0.0; mel.minimum_samples - audio.len()];
+                padded.extend_from_slice(audio);
+                &padded
+            } else {
+                audio
+            };
+            let (shape, features) = mel.spectrogram.compute(input);
+            let output = self.session.run(ort::inputs![
+                "mel" => tensor(&shape, features, mel.fp16)?,
+                "threshold" => tensor(&[], vec![mel.threshold], mel.threshold_fp16)?,
+            ])?;
+            let pitch = output.get("pitchf").context("Missing pitch model output")?;
+            Ok(float_output(pitch)?.1)
+        } else {
+            crepe_pitch(&mut self.session, audio)
+        }
+    }
+}
+
+pub struct Model {
+    voice: Session,
+    embedder: Session,
+    pitch: Option<PitchExtractor>,
+    index: Option<Index>,
+    metadata: Metadata,
+    voice_inputs: Vec<Input>,
+    embedder_fp16: bool,
+    history: Vec<f32>,
+    aligner: Aligner,
+    stream_shape: Option<(u32, u32, usize, usize, usize)>,
+}
+
+impl Model {
+    pub fn open(
+        backend: Backend,
+        voice: &Path,
+        embedder: &Path,
+        pitch_file: Option<&Path>,
+        index: Option<&Path>,
+    ) -> Result<Self> {
+        ensure!(
+            voice
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("onnx")),
+            "This build requires an RVC ONNX model"
+        );
+        ensure!(embedder.is_file(), "Select a ContentVec ONNX model");
+        let voice = backend.session(voice)?;
+        let metadata: Metadata = {
+            let model_metadata = voice.metadata()?;
+            let json = model_metadata
+                .custom("metadata")
+                .context("Missing RVC model metadata")?;
+            serde_json::from_str(&json).context("Invalid RVC model metadata")?
+        };
+        ensure!(
+            (16_000..=96_000).contains(&metadata.sample_rate),
+            "Unsupported RVC model sample rate"
+        );
+        ensure!(
+            matches!(metadata.channels, 256 | 768),
+            "Unsupported RVC feature width"
+        );
+        let index = index
+            .map(|path| Index::open(path, metadata.channels))
+            .transpose()?;
+        let voice_inputs: Vec<_> = voice
+            .inputs()
+            .iter()
+            .map(|input| {
+                let (fp16, rank) = match input.dtype() {
+                    ValueType::Tensor { ty, shape, .. } => {
+                        (*ty == TensorElementType::Float16, shape.len())
+                    }
+                    _ => (false, 0),
+                };
+                Input {
+                    name: input.name().to_owned(),
+                    fp16,
+                    rank,
+                }
+            })
+            .collect();
+        ensure!(
+            voice_inputs.iter().any(|input| input.name == "feats"),
+            "Missing RVC feats input"
+        );
+        ensure!(
+            voice
+                .outputs()
+                .iter()
+                .any(|output| output.name() == "audio"),
+            "Missing RVC audio output"
+        );
+        let needs_pitch = voice_inputs
+            .iter()
+            .any(|input| matches!(input.name.as_str(), "pitch" | "pitchf"));
+        let pitch = if needs_pitch {
+            let path = pitch_file.context("This RVC model requires an ONNX pitch model")?;
+            Some(PitchExtractor::open(backend, path)?)
+        } else {
+            None
+        };
+        let embedder = backend.session(embedder)?;
+        let embedder_input = embedder
+            .inputs()
+            .iter()
+            .find(|input| input.name() == "audio")
+            .context("Missing ContentVec audio input")?;
+        let embedder_fp16 = matches!(
+            embedder_input.dtype(),
+            ValueType::Tensor {
+                ty: TensorElementType::Float16,
+                ..
+            }
+        );
+        Ok(Self {
+            voice,
+            embedder,
+            pitch,
+            index,
+            metadata,
+            voice_inputs,
+            embedder_fp16,
+            history: Vec::new(),
+            aligner: Aligner::new(0, 0),
+            stream_shape: None,
+        })
+    }
+
+    pub fn details(&self) -> (u32, usize, u32, bool, &str) {
+        let layer = self.metadata.layer.unwrap_or(9);
+        (
+            self.metadata.sample_rate,
+            self.metadata.channels,
+            layer,
+            self.pitch.is_some(),
+            &self.metadata.version,
+        )
+    }
+
+    pub fn pitch_name(&self) -> Option<&'static str> {
+        self.pitch.as_ref().map(|pitch| pitch.name)
+    }
+
+    pub fn reset(&mut self) {
+        self.history.clear();
+        self.aligner.reset();
+    }
+
+    pub fn convert(
+        &mut self,
+        audio: &[f32],
+        input_rate: u32,
+        output_rate: u32,
+        settings: ConversionSettings,
+    ) -> Result<(Vec<f32>, f32)> {
+        if audio.is_empty() {
+            return Ok((Vec::new(), 0.0));
+        }
+        let block =
+            (audio.len() as f64 * f64::from(output_rate) / f64::from(input_rate)).round() as usize;
+        let overlap = (settings.overlap_seconds * output_rate as f32) as usize;
+        let context = (settings.context_seconds * FEATURE_RATE as f32) as usize;
+        let search = (output_rate / 100) as usize;
+        let shape = (input_rate, output_rate, audio.len(), overlap, context);
+        if self.stream_shape != Some(shape) {
+            self.history.clear();
+            self.aligner = Aligner::new(overlap, search);
+            self.stream_shape = Some(shape);
+        }
+        let chunk = resample(audio, input_rate, FEATURE_RATE);
+        let return_frames = ((block + overlap + search) * 100).div_ceil(output_rate as usize);
+        let frame_count = (context
+            + chunk.len()
+            + (overlap + search) * FEATURE_RATE as usize / output_rate as usize)
+            .div_ceil(HOP)
+            .max(return_frames + 4);
+        let length = frame_count * HOP;
+        self.history.resize(length, 0.0);
+        self.history.rotate_left(chunk.len());
+        self.history[length - chunk.len()..].copy_from_slice(&chunk);
+        let volume_frames = chunk.len() + overlap * FEATURE_RATE as usize / output_rate as usize;
+        let volume = rms(&self.history[length.saturating_sub(volume_frames)..]);
+
+        if volume < 10_f32.powf(settings.silence_db / 20.0) {
+            self.aligner.reset();
+            return Ok((vec![0.0; block], volume));
+        }
+
+        let layer = self.metadata.layer.unwrap_or(9);
+        let embed_input = tensor(&[1, length], self.history.clone(), self.embedder_fp16)?;
+        let outputs = self.embedder.run(ort::inputs!["audio" => embed_input])?;
+        let feature_names = if layer == 9 {
+            ["units9", "unit9"]
+        } else {
+            ["unit12", "units12"]
+        };
+        let features = feature_names
+            .iter()
+            .find_map(|name| outputs.get(*name))
+            .context("Missing ContentVec feature output for this RVC model")?;
+        let (shape, features) = float_output(features)?;
+        let channels = self.metadata.channels;
+        ensure!(
+            shape.len() == 3
+                && shape[0] == 1
+                && shape[2] == channels as i64
+                && !features.is_empty()
+                && features.len().is_multiple_of(channels),
+            "Unexpected ContentVec feature shape"
+        );
+        let available_frames = features.len() / channels;
+        drop(outputs);
+
+        let formant_factor = 2_f32.powf(settings.formant / 12.0);
+        let formant_length = (return_frames as f32 * formant_factor).ceil() as usize;
+        let (pitch, pitchf) = if let Some(pitch) = &mut self.pitch {
+            let mut fine = pitch.predict(&self.history)?;
+            ensure!(
+                fine.len() >= frame_count,
+                "Pitch model returned too few frames"
+            );
+            fine.drain(..fine.len() - frame_count);
+            let shift = 2_f32.powf((settings.transpose as f32 - settings.formant) / 12.0);
+            fine.iter_mut().for_each(|frequency| {
+                *frequency = if frequency.is_finite() {
+                    frequency.max(0.0) * shift
+                } else {
+                    0.0
+                };
+            });
+            let coarse = fine.iter().copied().map(coarse_pitch).collect();
+            fine.iter_mut()
+                .for_each(|frequency| *frequency *= formant_length as f32 / return_frames as f32);
+            (coarse, fine)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        let skip = (frame_count - return_frames) / 2;
+        let indexed = self
+            .index
+            .as_ref()
+            .filter(|_| settings.index_ratio > 0.0)
+            .map(|index| {
+                let mut indexed = features.clone();
+                for (original, target) in features
+                    .chunks_exact(channels)
+                    .zip(indexed.chunks_exact_mut(channels))
+                    .skip(skip)
+                {
+                    index.blend(original, target, settings.index_ratio);
+                }
+                indexed
+            });
+        let mut upsampled = Vec::with_capacity(frame_count * channels);
+        for frame in 0..frame_count {
+            let start = (frame / 2).min(available_frames - 1) * channels;
+            let original = &features[start..start + channels];
+            if let Some(indexed) = &indexed {
+                let retrieved = &indexed[start..start + channels];
+                let blend = match pitchf.get(frame) {
+                    Some(frequency) if *frequency < 1.0 && settings.protect < 0.5 => {
+                        settings.protect
+                    }
+                    _ => 1.0,
+                };
+                upsampled.extend(
+                    original
+                        .iter()
+                        .zip(retrieved)
+                        .map(|(a, b)| a + (b - a) * blend),
+                );
+            } else {
+                upsampled.extend_from_slice(original);
+            }
+        }
+
+        let mut inputs: Vec<(&str, SessionInputValue<'_>)> = Vec::new();
+        for input in &self.voice_inputs {
+            let value = match input.name.as_str() {
+                "feats" => tensor(
+                    &[1, frame_count, channels],
+                    std::mem::take(&mut upsampled),
+                    input.fp16,
+                )?,
+                "pitchf" => tensor(&[1, frame_count], pitchf.clone(), input.fp16)?,
+                "pitch" => Tensor::from_array(([1, frame_count], pitch.clone()))?.into_dyn(),
+                "p_len" => integer(frame_count as i64, input.rank)?,
+                "sid" => integer(settings.speaker, input.rank)?,
+                "skip_head" => integer((frame_count - return_frames) as i64, input.rank)?,
+                "return_length" => integer(return_frames as i64, input.rank)?,
+                "formant_length" => integer(formant_length as i64, input.rank)?,
+                name => anyhow::bail!("Unsupported RVC model input: {name}"),
+            };
+            inputs.push((input.name.as_str(), value.into()));
+        }
+        let outputs = self.voice.run(inputs)?;
+        let output = outputs.get("audio").context("RVC did not return audio")?;
+        let (_, mut samples) = float_output(output)?;
+        let model_rate = self.metadata.sample_rate;
+        let output_prefix = (formant_length * model_rate as usize) / 100;
+        if samples.len() > output_prefix {
+            if self
+                .voice_inputs
+                .iter()
+                .any(|input| input.name == "skip_head")
+            {
+                samples.truncate(output_prefix);
+            } else {
+                samples.drain(..samples.len() - output_prefix);
+            }
+        }
+        let gain = volume.sqrt();
+        for sample in &mut samples {
+            *sample = if sample.is_finite() {
+                sample.clamp(-1.0, 1.0) * gain
+            } else {
+                0.0
+            };
+        }
+        let scaled_rate = ((model_rate / 100) as f32 * formant_factor).floor() as u32 * 100;
+        let mut samples = resample(&samples, scaled_rate, output_rate);
+        let result = self
+            .aligner
+            .align(&mut samples, block)
+            .context("RVC returned a shorter block than requested")?;
+        Ok((result, volume))
+    }
+}
+
+fn tensor(shape: &[usize], values: Vec<f32>, fp16: bool) -> Result<DynValue> {
+    if fp16 {
+        let values: Vec<_> = values.into_iter().map(f16::from_f32).collect();
+        Ok(Tensor::from_array((shape.to_vec(), values))?.into_dyn())
+    } else {
+        Ok(Tensor::from_array((shape.to_vec(), values))?.into_dyn())
+    }
+}
+
+fn integer(value: i64, rank: usize) -> Result<DynValue> {
+    Ok(Tensor::from_array((vec![1; rank], vec![value]))?.into_dyn())
+}
+
+fn float_output(value: &DynValue) -> Result<(Vec<i64>, Vec<f32>)> {
+    if let Ok((shape, values)) = value.try_extract_tensor::<f32>() {
+        return Ok((shape.to_vec(), values.to_vec()));
+    }
+    let (shape, values) = value.try_extract_tensor::<f16>()?;
+    Ok((
+        shape.to_vec(),
+        values.iter().map(|value| value.to_f32()).collect(),
+    ))
+}
+
+fn coarse_pitch(frequency: f32) -> i64 {
+    let mel = |hz| 1127.0 * f32::ln_1p(hz / 700.0);
+    ((mel(frequency) - mel(50.0)) * 254.0 / (mel(1100.0) - mel(50.0)) + 1.0)
+        .round_ties_even()
+        .clamp(1.0, 255.0) as i64
+}
+
+fn crepe_pitch(session: &mut Session, audio: &[f32]) -> Result<Vec<f32>> {
+    const WINDOW: usize = 1024;
+    const BINS: usize = 360;
+    const BASE_CENTS: f32 = 1997.3794;
+    let count = audio.len() / HOP + 1;
+    let mut frames = vec![0.0; WINDOW * count];
+    for (frame_index, frame) in frames.chunks_exact_mut(WINDOW).enumerate() {
+        let center = frame_index * HOP;
+        let start = center.saturating_sub(WINDOW / 2);
+        let end = (center + WINDOW / 2).min(audio.len());
+        let offset = (WINDOW / 2).saturating_sub(center);
+        frame[offset..offset + end - start].copy_from_slice(&audio[start..end]);
+    }
+    let outputs =
+        session.run(ort::inputs!["frames" => tensor(&[count, WINDOW], frames, false)?])?;
+    let (_, logits) = float_output(&outputs[0])?;
+    ensure!(
+        logits.len() == count * BINS,
+        "Unexpected CREPE output shape"
+    );
+    let frequency_to_bin = |hz: f32| (1200.0 * (hz / 10.0).log2() - BASE_CENTS) / 20.0;
+    let min_bin = frequency_to_bin(50.0).floor() as usize;
+    let max_bin = frequency_to_bin(1100.0).ceil() as usize;
+    let mut frequencies = Vec::with_capacity(count);
+    let mut periodicities = Vec::with_capacity(count);
+    for row in logits.chunks_exact(BINS) {
+        let mut peak = min_bin;
+        for index in min_bin + 1..max_bin {
+            if row[index] > row[peak] {
+                peak = index;
+            }
+        }
+        let start = peak.saturating_sub(4).max(min_bin);
+        let end = (peak + 5).min(max_bin);
+        let mut total = 0.0;
+        let mut weighted = 0.0;
+        for (offset, logit) in row[start..end].iter().enumerate() {
+            let probability = logit.max(0.0);
+            total += probability;
+            weighted += probability * (BASE_CENTS + (start + offset) as f32 * 20.0);
+        }
+        let cents = weighted / total.max(f32::MIN_POSITIVE);
+        frequencies.push(10.0 * 2_f32.powf(cents / 1200.0));
+        periodicities.push(row[peak]);
+    }
+    let median = |values: &[f32], index: usize| {
+        let mut neighbors = [
+            values[index.saturating_sub(1)],
+            values[index],
+            values[(index + 1).min(count - 1)],
+        ];
+        neighbors.sort_by(f32::total_cmp);
+        neighbors[1]
+    };
+    Ok((0..count)
+        .map(|index| {
+            if median(&periodicities, index) >= 0.1 {
+                median(&frequencies, index)
+            } else {
+                0.0
+            }
+        })
+        .collect())
+}
