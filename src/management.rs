@@ -23,6 +23,7 @@ use crate::{
     api::{bad_request, field, fields, filename},
     checkpoint::{Checkpoint, write_new},
     engine::{ModelPaths, SharedEngine},
+    index::Index,
     model::Backend,
     rvc, samples,
     slots::{SLOT_COUNT, Slot, Staging, atomic_write, is_onnx, is_redirect},
@@ -141,10 +142,10 @@ fn reconfigure(engine: &SharedEngine, key: &str, value: &str) -> Result<()> {
         "gpu" => {
             let gpu: i32 = value.parse()?;
             backend = if gpu == -1 {
-                Backend::Cpu
+                Backend::preferred_host()
             } else {
                 ensure!(gpu >= 0, "Unknown GPU device");
-                let provider = if backend == Backend::Cpu {
+                let provider = if backend.gpu() == -1 {
                     Backend::available_gpu()?
                 } else {
                     backend
@@ -329,12 +330,13 @@ pub async fn load(State(engine): State<SharedEngine>, request: Request) -> Respo
             )?;
             install(&engine, params.slot, stage, slot)?;
         } else {
-            let (mut voice, mut index) = (None, None);
+            let (mut voice, mut index, mut sidecar) = (None, None, None);
             let mut accepted = Vec::new();
             for file in &params.files {
                 let kind = match file.kind.as_str() {
                     "rvcModel" => &mut voice,
                     "rvcIndex" => &mut index,
+                    "rvcIndexData" => &mut sidecar,
                     _ => anyhow::bail!("Invalid model file type"),
                 };
                 ensure!(kind.is_none(), "Duplicate {} file", file.kind);
@@ -351,6 +353,20 @@ pub async fn load(State(engine): State<SharedEngine>, request: Request) -> Respo
                 *kind = Some(name);
             }
             let voice = voice.context("Missing RVC model file")?;
+            let expected = index
+                .map(|name| Index::sidecar(&stage.payload.join(name)))
+                .transpose()?
+                .flatten();
+            ensure!(
+                expected.as_ref().map(|(name, _)| name.as_str()) == sidecar,
+                "Upload the matching FAISS sidecar as rvcIndexData"
+            );
+            if let Some((name, length)) = expected {
+                ensure!(
+                    fs::metadata(stage.payload.join(name))?.len() == length,
+                    "Incorrect FAISS sidecar length"
+                );
+            }
             let slot = stage.candidate(voice, index)?;
             install(&engine, params.slot, stage, slot)?;
             for source in accepted {
@@ -416,6 +432,13 @@ pub fn install_local(
     };
     let voice = copy(&paths.voice)?;
     let faiss = paths.index.as_deref().map(copy).transpose()?;
+    if let (Some(index), Some(staged)) = (&paths.index, &faiss)
+        && let Some((name, _)) = Index::sidecar(&stage.payload.join(staged))?
+    {
+        let sidecar = index.with_file_name(name);
+        ensure!(!is_redirect(&sidecar)?, "Invalid FAISS sidecar file");
+        copy(&sidecar)?;
+    }
     let slot = stage.candidate(&voice, faiss.as_deref())?;
     activate_install(engine, stage, slot, index, backend)
 }

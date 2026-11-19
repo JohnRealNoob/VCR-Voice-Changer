@@ -39,7 +39,9 @@ cargo run --locked -- --model 'C:\Models\rmvpe.pt' --export-pitch-onnx 'C:\Model
 cargo run --locked -- --merge 'C:\Models\merged.pth' 'C:\Models\a.pth' 3 'C:\Models\b.safetensors' 1
 ~~~
 
-Merge weights are normalized. Use a .safetensors destination for SafeTensors output. The Rust encoder and decoder generate ONNX graphs directly from typed checkpoint weights. The FAISS reader supports little-endian Flat and IVF-Flat indexes with L2 or inner-product metrics and in-memory inverted lists. [FAISS serialization](https://github.com/facebookresearch/faiss/blob/v1.12.0/faiss/impl/index_write.cpp).
+Merge weights are normalized. Use a .safetensors destination for SafeTensors output. The Rust encoder and decoder generate ONNX graphs directly from typed checkpoint weights.
+
+The FAISS reader supports little-endian Flat, PQ, SQ, IVF-Flat, IVF-PQ, and IVF-SQ with L2 or inner-product metrics. IVF indexes need a flat coarse quantizer. For an on-disk index, place the data file named in the index beside the .index file. Desktop installs automatically copy the pair into the model slot. The app reconstructs and holds the vectors in memory, with a 1 GiB limit on decoded vectors. [FAISS serialization](https://github.com/facebookresearch/faiss/blob/v1.12.0/faiss/impl/index_write.cpp).
 
 ## Client API
 
@@ -47,9 +49,13 @@ The app listens on 127.0.0.1:18888. Use --port to choose a different port. VC_AL
 
 Model and configuration routes include /info, /edition, /version, /api/hello, /stream, /upload_file, /load_model, /update_settings, /onnx, /merge_model, /update_model_default, /update_model_info, and /upload_model_assets. Slot assets are served from /model_dir and generated WAVs and merges from /tmp. The management routes accept multipart and URL-encoded forms where the source accepts forms. Multipart is required for file uploads.
 
+When installing an on-disk FAISS index via /load_model, upload the companion data file and include it as `kind: "rvcIndexData"` alongside `rvcIndex` in the `files` array. Keep the companion file's original basename.
+
 ## macOS, Linux, and headless deployments
 
-The CI matrix builds Windows x64, Linux x64, and macOS for Intel and Apple Silicon. On Linux, the build needs the ALSA and window-system development headers listed in the workflow. macOS uses Core Audio. Linux can use the CPU, CUDA, or ROCm build of ONNX Runtime. ROCm requires an ONNX Runtime distribution that still includes the ROCm execution provider. [ONNX Runtime installation](https://onnxruntime.ai/docs/install/). [ROCm provider support](https://onnxruntime.ai/docs/execution-providers/ROCm-ExecutionProvider.html).
+The CI matrix builds Windows x64, Linux x64, and macOS for Intel and Apple Silicon. On Linux, the build needs the ALSA and window-system development headers listed in the workflow. Linux can use CPU, CUDA, or ROCm builds of ONNX Runtime. ROCm requires a runtime that includes the ROCm execution provider. [ONNX Runtime installation](https://onnxruntime.ai/docs/install/). [ROCm provider support](https://onnxruntime.ai/docs/execution-providers/ROCm-ExecutionProvider.html).
+
+macOS uses Core Audio for desktop audio. Set ORT_DYLIB_PATH to an ONNX Runtime 1.20 or later macOS library with CoreML support and choose **CoreML** or launch with `--backend coreml`. Apple Silicon defaults to CoreML when the provider is present. Choose **CPU** or use `--backend cpu` to select CPU explicitly. The legacy GPU ID `-1` selects the host default. [CoreML execution provider](https://onnxruntime.ai/docs/execution-providers/CoreML-ExecutionProvider.html).
 
 Headless mode works with a local browser client or an SSH forward. Launch the server on its default loopback port and forward 18888 to that host. A Dockerfile is included for Linux headless deployments with a mounted runtime and model directory. The headless notebook has build and launch cells for Colab and Kaggle.
 
@@ -62,4 +68,6 @@ docker run --rm --network host --user "$(id -u):$(id -g)" \
 
 ## Verification and compatibility
 
-Windows smoke tests loaded the supplied Poru, Karu, and Evalia checkpoints with their matching FAISS indexes on CPU, CUDA, and DirectML respectively. The legacy REST and Socket.IO clients exchanged converted PCM16. Management tests verified slot persistence, ONNX export, a weighted PyTorch merge, and input/output WAV recordings. CPU conversion took longer than real time on the tested machine. Physical audio routing, macOS, Linux, and ROCm still require device or platform validation. The checkpoint reader supports PyTorch ZIP, legacy PyTorch stream files, and SafeTensors. Other FAISS structures, including compressed and on-disk indexes, are outside the native reader's current coverage.
+Windows smoke tests loaded the supplied Poru, Karu, and Evalia checkpoints with their matching FAISS indexes on CPU, CUDA, and DirectML respectively. The legacy REST and Socket.IO clients exchanged converted PCM16. Management tests verified slot persistence, ONNX export, a weighted PyTorch merge, and input/output WAV recordings. CPU conversion took longer than real time on the tested machine. Physical audio routing, CoreML, Linux, and ROCm still require device or platform validation. The checkpoint reader supports PyTorch ZIP, legacy PyTorch stream files, and SafeTensors. FAISS graph, pre-transform, and FastScan index types still require a compatible Flat, PQ, or SQ export.
+
+Retrieval results were compared with FAISS across 27 cases. A compressed IVF-PQ index built from the supplied Poru features also passed end-to-end conversion. The legacy API installed the separate-data version and rejected missing or truncated data files. The installed slot restored after restart.

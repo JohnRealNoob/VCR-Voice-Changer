@@ -150,6 +150,7 @@ pub struct Engine {
 
 impl Default for Engine {
     fn default() -> Self {
+        let backend = Backend::preferred_host();
         Self {
             settings: ConversionSettings::default(),
             pass_through: false,
@@ -157,7 +158,7 @@ impl Default for Engine {
             output_rate: 48_000,
             chunk_size: 192,
             local: false,
-            backend: Backend::Cpu,
+            backend,
             paths: None,
             slots: BTreeMap::new(),
             model_root: std::env::var_os("VC_MODEL_DIR")
@@ -170,7 +171,11 @@ impl Default for Engine {
             force_fp32: false,
             disable_jit: false,
             sample_models: Vec::new(),
-            gpus: vec![json!({"id": -1, "name": "CPU", "backend": "cpu"})],
+            gpus: vec![if backend == Backend::CoreMl {
+                json!({"id": -1, "name": "CoreML", "backend": "mps"})
+            } else {
+                json!({"id": -1, "name": "CPU", "backend": "cpu"})
+            }],
             local_stats: tokio::sync::broadcast::channel(8).0,
             server_audio: crate::audio::ServerAudio::default(),
             audio_control: None,
@@ -226,7 +231,9 @@ impl Engine {
             Some("CUDA") => Backend::Cuda(gpu.max(0)),
             Some("DirectML") => Backend::DirectMl(gpu.max(0)),
             Some("ROCm") => Backend::Rocm(gpu.max(0)),
+            Some("CoreML" | "MPS") if Backend::coreml_available() => Backend::CoreMl,
             None if gpu >= 0 => Backend::available_gpu().unwrap_or_default().device(gpu),
+            None => self.backend,
             _ => Backend::Cpu,
         };
         saved["modelSlotIndex"]
@@ -495,7 +502,8 @@ impl Engine {
             "serverAudioStated": u8::from(self.local),
             "serverAudioInputDevices": self.server_audio.input_devices, "serverAudioOutputDevices": self.server_audio.output_devices,
             "gpus": self.gpus,
-            "gpu": self.backend.gpu(), "forceFp32": u8::from(self.force_fp32), "disableJit": u8::from(self.disable_jit),
+            "gpu": self.backend.gpu(), "backend": self.backend.name(),
+            "forceFp32": u8::from(self.force_fp32), "disableJit": u8::from(self.disable_jit),
             "f0Detector": self.pitch_detector.as_deref().or_else(|| self.model.as_ref().and_then(Model::pitch_name)).unwrap_or("rmvpe_onnx"),
             "voiceChangerParams": {"model_dir": "/model_dir"},
             "tran": self.settings.transpose, "dstId": self.settings.speaker,

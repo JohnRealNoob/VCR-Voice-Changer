@@ -696,6 +696,7 @@ impl eframe::App for Desktop {
                                         Some(Backend::Cuda(0)),
                                         cfg!(windows).then_some(Backend::DirectMl(0)),
                                         cfg!(target_os = "linux").then_some(Backend::Rocm(0)),
+                                        cfg!(target_os = "macos").then_some(Backend::CoreMl),
                                     ];
                                     for backend in backends.into_iter().flatten() {
                                         ui.selectable_value(

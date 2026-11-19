@@ -67,12 +67,13 @@ fn main() -> anyhow::Result<()> {
                     "cuda" => model::Backend::Cuda(0),
                     "directml" | "dml" => model::Backend::DirectMl(0),
                     "rocm" => model::Backend::Rocm(0),
+                    "coreml" => model::Backend::CoreMl,
                     name => anyhow::bail!("Unknown inference backend: {name}"),
                 })
             }
             "--help" | "-h" => {
                 println!(
-                    "vc-rust [--server-only] [--port PORT] [--model MODEL] [--index FILE.index] [--backend cpu|cuda|directml|rocm]\nvc-rust --model CHECKPOINT --export-onnx OUTPUT.onnx\nvc-rust --model PITCH_CHECKPOINT --export-pitch-onnx OUTPUT.onnx\nvc-rust --merge OUTPUT CHECKPOINT STRENGTH [CHECKPOINT STRENGTH ...]\nvc-rust --download-assets"
+                    "vc-rust [--server-only] [--port PORT] [--model MODEL] [--index FILE.index] [--backend cpu|cuda|directml|rocm|coreml]\nvc-rust --model CHECKPOINT --export-onnx OUTPUT.onnx\nvc-rust --model PITCH_CHECKPOINT --export-pitch-onnx OUTPUT.onnx\nvc-rust --merge OUTPUT CHECKPOINT STRENGTH [CHECKPOINT STRENGTH ...]\nvc-rust --download-assets"
                 );
                 return Ok(());
             }

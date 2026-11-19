@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use half::f16;
 use ort::{
-    ep::{CUDA, DirectML, ExecutionProvider, ROCm},
+    ep::{CUDA, CoreML, DirectML, ExecutionProvider, ROCm, coreml::ComputeUnits},
     session::{Session, SessionInputValue, builder::SessionBuilder},
     value::{DynValue, Tensor, TensorElementType, ValueType},
 };
@@ -28,6 +28,7 @@ pub enum Backend {
     Cuda(i32),
     DirectMl(i32),
     Rocm(i32),
+    CoreMl,
 }
 
 impl Backend {
@@ -37,12 +38,13 @@ impl Backend {
             Self::Cuda(_) => "CUDA",
             Self::DirectMl(_) => "DirectML",
             Self::Rocm(_) => "ROCm",
+            Self::CoreMl => "CoreML",
         }
     }
 
     pub fn gpu(self) -> i32 {
         match self {
-            Self::Cpu => -1,
+            Self::Cpu | Self::CoreMl => -1,
             Self::Cuda(id) | Self::DirectMl(id) | Self::Rocm(id) => id,
         }
     }
@@ -53,7 +55,21 @@ impl Backend {
             Self::Cuda(_) => Self::Cuda(id),
             Self::DirectMl(_) => Self::DirectMl(id),
             Self::Rocm(_) => Self::Rocm(id),
+            Self::CoreMl => Self::CoreMl,
         }
+    }
+
+    pub fn preferred_host() -> Self {
+        if cfg!(target_arch = "aarch64") && Self::coreml_available() {
+            return Self::CoreMl;
+        }
+        Self::Cpu
+    }
+
+    pub fn coreml_available() -> bool {
+        cfg!(target_os = "macos")
+            && Self::initialize_runtime().is_ok()
+            && CoreML::default().is_available().unwrap_or(false)
     }
 
     pub fn available_gpu() -> Result<Self> {
@@ -129,6 +145,20 @@ impl Backend {
                     .build()
                     .error_on_failure()])
                 .map_err(|error| anyhow::anyhow!("{error}"))?,
+            Self::CoreMl => {
+                ensure!(cfg!(target_os = "macos"), "CoreML requires macOS");
+                let units = if cfg!(target_arch = "aarch64") {
+                    ComputeUnits::CPUAndNeuralEngine
+                } else {
+                    ComputeUnits::CPUAndGPU
+                };
+                builder
+                    .with_execution_providers([CoreML::default()
+                        .with_compute_units(units)
+                        .build()
+                        .error_on_failure()])
+                    .map_err(|error| anyhow::anyhow!("{error}"))?
+            }
         };
         Ok(builder)
     }
