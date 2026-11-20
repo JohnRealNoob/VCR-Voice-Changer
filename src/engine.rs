@@ -28,7 +28,7 @@ pub enum Source {
     Rest,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ModelPaths {
     pub voice: PathBuf,
     pub contentvec: PathBuf,
@@ -228,9 +228,27 @@ impl Engine {
             self.server_audio.input_id = -1;
             self.server_audio.output_id = -1;
             self.server_audio.monitor_id = -1;
+            self.server_audio.input_name = None;
+            self.server_audio.output_name = None;
+            self.server_audio.monitor_name = None;
             self.server_audio.exclusive = false;
             self.server_audio.asio_input = -1;
             self.server_audio.asio_output = -1;
+        } else {
+            let name = |key, id| {
+                (id >= 0)
+                    .then(|| {
+                        saved[key]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .flatten()
+            };
+            self.server_audio.input_name = name("inputDeviceName", self.server_audio.input_id);
+            self.server_audio.output_name = name("outputDeviceName", self.server_audio.output_id);
+            self.server_audio.monitor_name =
+                name("monitorDeviceName", self.server_audio.monitor_id);
         }
         let gpu = saved["gpu"]
             .as_i64()
@@ -269,6 +287,9 @@ impl Engine {
             "protect": self.settings.protect, "silenceFront": u8::from(self.settings.silence_front),
             "forceFp32": u8::from(self.force_fp32), "disableJit": u8::from(self.disable_jit),
             "f0Detector": self.pitch_detector,
+            "inputDeviceName": self.server_audio.input_name,
+            "outputDeviceName": self.server_audio.output_name,
+            "monitorDeviceName": self.server_audio.monitor_name,
         });
         let mut data = self.stored_settings.clone();
         data.extend(saved.as_object().unwrap().clone());
@@ -437,11 +458,12 @@ impl Engine {
         }
         let (input_rate, output_rate) = rates.unwrap_or((self.input_rate, self.output_rate));
         if self.pass_through {
-            let samples = if rates.is_some() {
-                crate::dsp::resample(audio, input_rate, output_rate)
-            } else {
-                audio.to_vec()
-            };
+            let samples = crate::dsp::resample(audio, input_rate, output_rate);
+            if let Some(recorder) = &mut self.recorder {
+                recorder
+                    .write((input_rate, output_rate), audio, &samples)
+                    .map_err(|error| ("Exception", format!("{error:#}")))?;
+            }
             return Ok(Converted {
                 samples,
                 volume: rms(audio),
@@ -551,12 +573,33 @@ impl Engine {
 }
 
 fn startup_pitch_name() -> &'static str {
-    if std::env::var_os("VC_PITCH_PATH").is_some_and(|path| {
-        std::path::Path::new(&path)
-            .file_name()
-            .is_some_and(|name| name.eq_ignore_ascii_case("fcpe.onnx"))
-    }) {
-        "fcpe_onnx"
+    let Some(path) = std::env::var_os("VC_PITCH_PATH").filter(|value| !value.is_empty()) else {
+        return "rmvpe_onnx";
+    };
+    let Some(name) = std::path::Path::new(&path)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+    else {
+        return "rmvpe_onnx";
+    };
+    if name.ends_with(".onnx") {
+        if name.contains("fcpe") {
+            "fcpe_onnx"
+        } else if name.contains("crepe") && name.contains("full") {
+            "crepe_full_onnx"
+        } else if name.contains("crepe") && name.contains("tiny") {
+            "crepe_tiny_onnx"
+        } else {
+            "rmvpe_onnx"
+        }
+    } else if name.contains("fcpe") {
+        "fcpe"
+    } else if name.contains("crepe") && name.contains("full") {
+        "crepe_full"
+    } else if name.contains("crepe") && name.contains("tiny") {
+        "crepe_tiny"
+    } else if name.contains("rmvpe") {
+        "rmvpe"
     } else {
         "rmvpe_onnx"
     }
@@ -581,4 +624,54 @@ where
         "Setting is outside its supported range"
     );
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saves_and_restores_device_names_and_inference_options() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("vc-rust-engine-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir)?;
+        let result = (|| {
+            let mut engine = Engine {
+                model_root: dir.join("models"),
+                settings_path: dir.join("stored_setting.json"),
+                use_onnx: true,
+                force_fp32: true,
+                pitch_detector: Some("fcpe_onnx".into()),
+                ..Engine::default()
+            };
+            engine.server_audio.input_id = 1;
+            engine.server_audio.output_id = 2;
+            engine.server_audio.monitor_id = -1;
+            engine.server_audio.input_name = Some("Mic USB".into());
+            engine.server_audio.output_name = Some("Speakers".into());
+            engine.server_audio.monitor_name = Some("Stale Monitor".into());
+            engine.save_settings()?;
+
+            let mut restored = Engine {
+                model_root: dir.join("models"),
+                settings_path: dir.join("stored_setting.json"),
+                ..Engine::default()
+            };
+            restored.restore();
+            assert!(restored.use_onnx);
+            assert!(restored.force_fp32);
+            assert_eq!(restored.pitch_detector.as_deref(), Some("fcpe_onnx"));
+            assert_eq!(restored.server_audio.input_id, 1);
+            assert_eq!(restored.server_audio.output_id, 2);
+            assert_eq!(restored.server_audio.monitor_id, -1);
+            assert_eq!(restored.server_audio.input_name.as_deref(), Some("Mic USB"));
+            assert_eq!(
+                restored.server_audio.output_name.as_deref(),
+                Some("Speakers")
+            );
+            assert_eq!(restored.server_audio.monitor_name, None);
+            Ok(())
+        })();
+        std::fs::remove_dir_all(&dir).ok();
+        result
+    }
 }

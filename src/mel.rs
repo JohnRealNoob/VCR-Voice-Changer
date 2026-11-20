@@ -66,10 +66,15 @@ impl Spectrogram {
     }
 
     pub fn compute(&self, audio: &[f32]) -> (Vec<usize>, Vec<f32>) {
-        let count = audio.len() / HOP + 1;
-        let (padding, shape, band_major) = match self.style {
-            Style::Rmvpe => (0, vec![1, BANDS, count], true),
-            Style::Fcpe => ((WINDOW - HOP) / 2, vec![1, count, BANDS], false),
+        let (count, padding, center_offset, shape, band_major) = match self.style {
+            Style::Rmvpe => {
+                let count = audio.len() / HOP + 1;
+                (count, 0, (WINDOW / 2) as isize, vec![1, BANDS, count], true)
+            }
+            Style::Fcpe => {
+                let count = (audio.len() / HOP).max(1);
+                (count, (WINDOW - HOP) / 2, 0, vec![1, count, BANDS], false)
+            }
         };
         let mut padded = Vec::new();
         let audio = if padding > 0 {
@@ -86,7 +91,7 @@ impl Spectrogram {
         let mut scratch = vec![Complex32::default(); self.fft.get_inplace_scratch_len()];
         let mut magnitudes = [0.0; WINDOW / 2 + 1];
         for frame in 0..count {
-            let start = (frame * HOP) as isize - (WINDOW / 2) as isize;
+            let start = (frame * HOP) as isize - center_offset;
             if start >= 0 && start as usize + WINDOW <= audio.len() {
                 let frame = &audio[start as usize..][..WINDOW];
                 for ((value, scale), sample) in window.iter_mut().zip(&self.hann).zip(frame) {
@@ -141,5 +146,35 @@ fn slaney_hz(mel: f32) -> f32 {
         mel / 0.015
     } else {
         1_000.0 * ((mel - 15.0) * 6.4_f32.ln() / 27.0).exp()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rmvpe_and_fcpe_center_frames_on_expected_samples() {
+        let mut rmvpe_audio = vec![0.0; 10 * HOP];
+        rmvpe_audio[5 * HOP] = 1.0;
+        let (shape, rmvpe) = Spectrogram::new(Style::Rmvpe).compute(&rmvpe_audio);
+        assert_eq!(shape, [1, BANDS, 11]);
+        let rmvpe_energy =
+            |frame: usize| -> f32 { (0..BANDS).map(|band| rmvpe[band * 11 + frame]).sum() };
+        let peak = rmvpe_energy(5);
+        for other in [3, 4, 6, 7] {
+            assert!(peak > rmvpe_energy(other));
+        }
+
+        let mut fcpe_audio = vec![0.0; 10 * HOP];
+        fcpe_audio[5 * HOP + HOP / 2] = 1.0;
+        let (shape, fcpe) = Spectrogram::new(Style::Fcpe).compute(&fcpe_audio);
+        assert_eq!(shape, [1, 10, BANDS]);
+        let fcpe_energy =
+            |frame: usize| -> f32 { fcpe[frame * BANDS..(frame + 1) * BANDS].iter().sum() };
+        let peak = fcpe_energy(5);
+        for other in [2, 3, 4, 6, 7, 8] {
+            assert!(peak > fcpe_energy(other));
+        }
     }
 }

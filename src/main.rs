@@ -175,7 +175,11 @@ fn main() -> anyhow::Result<()> {
             }
         }
     });
-    desktop::run(engine, address, server_error)
+    let result = desktop::run(engine.clone(), address, server_error);
+    if let Some(control) = engine.lock().unwrap().audio_control.clone() {
+        let _ = control.set(false);
+    }
+    result
 }
 
 fn argument(args: &mut impl Iterator<Item = String>, key: &str) -> anyhow::Result<String> {

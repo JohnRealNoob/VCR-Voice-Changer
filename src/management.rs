@@ -81,6 +81,15 @@ pub fn restore_selection(engine: &SharedEngine, index: i64) -> Result<()> {
 }
 
 pub fn select_model(engine: &SharedEngine, index: i64, persist: bool) -> Result<()> {
+    select_model_with_backend(engine, index, None, persist)
+}
+
+pub fn select_model_with_backend(
+    engine: &SharedEngine,
+    index: i64,
+    backend_override: Option<Backend>,
+    persist: bool,
+) -> Result<()> {
     if index == -1 {
         let mut state = engine.lock().unwrap();
         if persist {
@@ -92,7 +101,8 @@ pub fn select_model(engine: &SharedEngine, index: i64, persist: bool) -> Result<
     let index = u32::try_from(index)?;
     let (mut slot, backend, use_onnx) = {
         let state = engine.lock().unwrap();
-        if state.selected_slot == Some(index) {
+        let backend = backend_override.unwrap_or(state.backend);
+        if state.selected_slot == Some(index) && state.backend == backend {
             return Ok(());
         }
         let slot = state
@@ -100,7 +110,7 @@ pub fn select_model(engine: &SharedEngine, index: i64, persist: bool) -> Result<
             .get(&index)
             .cloned()
             .with_context(|| format!("Model slot {index} is empty"))?;
-        (slot, state.backend, state.use_onnx)
+        (slot, backend, state.use_onnx)
     };
     if use_onnx && ensure_exported(&mut slot)? {
         engine.lock().unwrap().slots.insert(index, slot.clone());
@@ -111,10 +121,14 @@ pub fn select_model(engine: &SharedEngine, index: i64, persist: bool) -> Result<
     let previous = state.settings;
     state.apply_defaults(&slot);
     if persist
-        && let Err(error) = state.save_settings_overrides([(
-            "modelSlotIndex",
-            json!(if slot.stored { i64::from(index) } else { -1 }),
-        )])
+        && let Err(error) = state.save_settings_overrides([
+            (
+                "modelSlotIndex",
+                json!(if slot.stored { i64::from(index) } else { -1 }),
+            ),
+            ("backend", json!(backend.name())),
+            ("gpu", json!(backend.gpu())),
+        ])
     {
         state.settings = previous;
         return Err(error);
@@ -123,17 +137,41 @@ pub fn select_model(engine: &SharedEngine, index: i64, persist: bool) -> Result<
     Ok(())
 }
 
+pub enum InferenceSetting {
+    PitchDetector(Option<String>),
+    UseOnnx(bool),
+    ForceFp32(bool),
+}
+
+pub fn update_inference(engine: &SharedEngine, change: InferenceSetting) -> Result<()> {
+    let (backend, mut pitch, mut force_fp32, mut use_onnx) = {
+        let state = engine.lock().unwrap();
+        (
+            state.backend,
+            state.pitch_detector.clone(),
+            state.force_fp32,
+            state.use_onnx,
+        )
+    };
+    match change {
+        InferenceSetting::PitchDetector(next) => {
+            if let Some(ref detector) = next {
+                crate::engine::ModelPaths::default().configured(Some(detector), false)?;
+            }
+            pitch = next;
+        }
+        InferenceSetting::UseOnnx(next) => use_onnx = next,
+        InferenceSetting::ForceFp32(next) => force_fp32 = next,
+    }
+    apply_reconfiguration(engine, backend, pitch, force_fp32, use_onnx)
+}
+
 fn reconfigure(engine: &SharedEngine, key: &str, value: &str) -> Result<()> {
     use crate::{engine::flag, model::Backend};
 
-    let (mut slot, direct, selected, mut backend, mut pitch, mut force_fp32, mut use_onnx) = {
+    let (mut backend, mut pitch, mut force_fp32, mut use_onnx) = {
         let state = engine.lock().unwrap();
         (
-            state
-                .selected_slot
-                .and_then(|index| state.slots.get(&index).cloned()),
-            state.paths.clone(),
-            state.selected_slot,
             state.backend,
             state.pitch_detector.clone(),
             state.force_fp32,
@@ -167,6 +205,27 @@ fn reconfigure(engine: &SharedEngine, key: &str, value: &str) -> Result<()> {
         "useONNX" => use_onnx = flag(value)?,
         _ => unreachable!(),
     }
+    apply_reconfiguration(engine, backend, pitch, force_fp32, use_onnx)
+}
+
+fn apply_reconfiguration(
+    engine: &SharedEngine,
+    backend: Backend,
+    pitch: Option<String>,
+    force_fp32: bool,
+    use_onnx: bool,
+) -> Result<()> {
+    let (mut slot, direct, selected, current_backend) = {
+        let state = engine.lock().unwrap();
+        (
+            state
+                .selected_slot
+                .and_then(|index| state.slots.get(&index).cloned()),
+            state.paths.clone(),
+            state.selected_slot,
+            state.backend,
+        )
+    };
     if use_onnx
         && let Some(slot) = &mut slot
         && ensure_exported(slot)?
@@ -174,17 +233,21 @@ fn reconfigure(engine: &SharedEngine, key: &str, value: &str) -> Result<()> {
     {
         engine.lock().unwrap().slots.insert(index, slot.clone());
     }
-    let paths = slot
+    let target = slot
         .as_ref()
         .map(|slot| slot.inference_paths(use_onnx))
-        .or(direct);
-    let model = paths
+        .or_else(|| direct.clone());
+    let model = target
         .map(|paths| {
-            let paths = paths.configured(pitch.as_deref(), force_fp32)?;
-            let model = paths.open(backend)?;
-            Ok::<_, anyhow::Error>((paths, model))
+            let configured = paths.configured(pitch.as_deref(), force_fp32)?;
+            if direct.as_ref() == Some(&configured) && backend == current_backend {
+                return Ok::<_, anyhow::Error>(None);
+            }
+            let model = configured.open(backend)?;
+            Ok(Some((configured, model)))
         })
-        .transpose()?;
+        .transpose()?
+        .flatten();
 
     let mut state = engine.lock().unwrap();
     state.save_settings_overrides([
@@ -439,7 +502,8 @@ pub fn install_local(
     {
         let sidecar = index.with_file_name(name);
         ensure!(!is_redirect(&sidecar)?, "Invalid FAISS sidecar file");
-        copy(&sidecar)?;
+        copy(&sidecar)
+            .with_context(|| format!("Missing FAISS sidecar file {}", sidecar.display()))?;
     }
     let slot = stage.candidate(&voice, faiss.as_deref())?;
     activate_install(engine, stage, slot, index, backend)
@@ -765,7 +829,12 @@ pub async fn model_file(
     if id >= SLOT_COUNT || simple_filename(&name).is_err() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let dir = engine.lock().unwrap().model_root.join(id.to_string());
+    let Ok(root) =
+        tokio::task::spawn_blocking(move || engine.lock().unwrap().model_root.clone()).await
+    else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let dir = root.join(id.to_string());
     if is_redirect(&dir).unwrap_or(true) {
         return StatusCode::NOT_FOUND.into_response();
     }

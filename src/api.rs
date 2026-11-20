@@ -164,7 +164,12 @@ pub async fn fields(request: Request) -> anyhow::Result<Vec<(String, String)>> {
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.split(';').next() == Some("application/x-www-form-urlencoded"));
+        .is_some_and(|value| {
+            value.split(';').next().is_some_and(|mime| {
+                mime.trim()
+                    .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+            })
+        });
     if urlencoded {
         let bytes = Bytes::from_request(request, &()).await?;
         return Ok(serde_urlencoded::from_bytes(&bytes)?);
@@ -201,7 +206,9 @@ pub fn filename(path: &str) -> anyhow::Result<&str> {
         .unwrap_or_default()
         .to_ascii_uppercase();
     let reserved = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str())
-        || (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.chars().count() == 4;
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit());
     anyhow::ensure!(
         !name.is_empty()
             && !name.ends_with(['.', ' '])
@@ -464,5 +471,15 @@ mod tests {
         let AudioRequest(timestamp, _, stream) = rmp_serde::from_slice(&bytes).unwrap();
         assert_eq!(timestamp, 1_799_999_999_999_f64);
         assert_eq!(stream.as_deref(), Some("stream"));
+    }
+
+    #[test]
+    fn validates_filenames_without_false_positive_device_blocks() {
+        assert_eq!(filename("comp.pth").unwrap(), "comp.pth");
+        assert_eq!(filename("comb.index").unwrap(), "comb.index");
+        assert!(filename("COM1.pth").is_err());
+        assert!(filename("lpt9.onnx").is_err());
+        assert!(filename("nul.pth").is_err());
+        assert!(filename("bad.. ").is_err());
     }
 }

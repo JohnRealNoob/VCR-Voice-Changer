@@ -98,10 +98,20 @@ impl Backend {
     fn initialize_runtime() -> Result<()> {
         static RUNTIME: OnceLock<Result<(), String>> = OnceLock::new();
         RUNTIME.get_or_init(|| {
-            let library = std::env::var_os("ORT_DYLIB_PATH").map_or_else(
-                || PathBuf::from(if cfg!(target_os = "windows") { "onnxruntime.dll" } else if cfg!(target_os = "macos") { "libonnxruntime.dylib" } else { "libonnxruntime.so" }),
-                PathBuf::from,
-            );
+            let library = std::env::var_os("ORT_DYLIB_PATH")
+                .filter(|value| !value.is_empty())
+                .map_or_else(
+                    || {
+                        PathBuf::from(if cfg!(target_os = "windows") {
+                            "onnxruntime.dll"
+                        } else if cfg!(target_os = "macos") {
+                            "libonnxruntime.dylib"
+                        } else {
+                            "libonnxruntime.so"
+                        })
+                    },
+                    PathBuf::from,
+                );
             ort::init_from(&library).map(|builder| { builder.commit(); }).map_err(|error| {
                 format!("Could not load ONNX Runtime from {}. Set ORT_DYLIB_PATH to a compatible runtime. {error}", library.display())
             })
@@ -260,6 +270,7 @@ struct PitchExtractor {
     session: Session,
     name: &'static str,
     mel: Option<MelInput>,
+    frames_fp16: bool,
 }
 
 struct MelInput {
@@ -283,7 +294,7 @@ impl PitchExtractor {
             )
         };
         let mel = session.inputs().iter().find(|input| input.name() == "mel");
-        let (name, mel) = if let Some(mel) = mel {
+        let (name, mel, frames_fp16) = if let Some(mel) = mel {
             let ValueType::Tensor { ty, shape, .. } = mel.dtype() else {
                 anyhow::bail!("Pitch model mel input must be a tensor");
             };
@@ -315,14 +326,19 @@ impl PitchExtractor {
                     Style::Fcpe => 0,
                 },
             };
-            (name, Some(mel))
+            (name, Some(mel), false)
         } else {
-            ensure!(
-                session
-                    .inputs()
-                    .iter()
-                    .any(|input| input.name() == "frames"),
-                "Unsupported pitch model input"
+            let frames = session
+                .inputs()
+                .iter()
+                .find(|input| input.name() == "frames")
+                .context("Unsupported pitch model input")?;
+            let frames_fp16 = matches!(
+                frames.dtype(),
+                ValueType::Tensor {
+                    ty: TensorElementType::Float16,
+                    ..
+                }
             );
             let full = file
                 .file_stem()
@@ -334,10 +350,16 @@ impl PitchExtractor {
                     "crepe_tiny_onnx"
                 },
                 None,
+                frames_fp16,
             )
         };
         let name = checkpoint.map_or(name, crate::pitch_models::Kind::name);
-        Ok(Self { session, name, mel })
+        Ok(Self {
+            session,
+            name,
+            mel,
+            frames_fp16,
+        })
     }
 
     fn predict(&mut self, audio: &[f32]) -> Result<Vec<f32>> {
@@ -358,7 +380,7 @@ impl PitchExtractor {
             let pitch = output.get("pitchf").context("Missing pitch model output")?;
             Ok(float_output(pitch)?.1)
         } else {
-            crepe_pitch(&mut self.session, audio)
+            crepe_pitch(&mut self.session, audio, self.frames_fp16)
         }
     }
 }
@@ -508,7 +530,7 @@ impl Model {
         }
         let block =
             (audio.len() as f64 * f64::from(output_rate) / f64::from(input_rate)).round() as usize;
-        let overlap = (settings.overlap_seconds * output_rate as f32) as usize;
+        let overlap = ((settings.overlap_seconds * output_rate as f32) as usize).min(block);
         let context = (settings.context_seconds * FEATURE_RATE as f32) as usize;
         let search = (output_rate / 100) as usize;
         let shape = (input_rate, output_rate, audio.len(), overlap, context);
@@ -518,7 +540,8 @@ impl Model {
             self.stream_shape = Some(shape);
         }
         let chunk = resample(audio, input_rate, FEATURE_RATE);
-        let return_frames = ((block + overlap + search) * 100).div_ceil(output_rate as usize);
+        let return_frames =
+            (((block + overlap + search) * 100).div_ceil(output_rate as usize)).max(1);
         let frame_count = (context
             + chunk.len()
             + (overlap + search) * FEATURE_RATE as usize / output_rate as usize)
@@ -727,7 +750,7 @@ fn coarse_pitch(frequency: f32) -> i64 {
         .clamp(1.0, 255.0) as i64
 }
 
-fn crepe_pitch(session: &mut Session, audio: &[f32]) -> Result<Vec<f32>> {
+fn crepe_pitch(session: &mut Session, audio: &[f32], fp16: bool) -> Result<Vec<f32>> {
     const WINDOW: usize = 1024;
     const BINS: usize = 360;
     const BASE_CENTS: f32 = 1997.3794;
@@ -740,8 +763,7 @@ fn crepe_pitch(session: &mut Session, audio: &[f32]) -> Result<Vec<f32>> {
         let offset = (WINDOW / 2).saturating_sub(center);
         frame[offset..offset + end - start].copy_from_slice(&audio[start..end]);
     }
-    let outputs =
-        session.run(ort::inputs!["frames" => tensor(&[count, WINDOW], frames, false)?])?;
+    let outputs = session.run(ort::inputs!["frames" => tensor(&[count, WINDOW], frames, fp16)?])?;
     let (_, logits) = float_output(&outputs[0])?;
     ensure!(
         logits.len() == count * BINS,

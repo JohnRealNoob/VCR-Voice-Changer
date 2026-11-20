@@ -110,7 +110,8 @@ pub struct Api {
 }
 
 pub fn configured() -> bool {
-    std::env::var_os("VC_PORTAUDIO_PATH").is_some() || local_default().is_file()
+    std::env::var_os("VC_PORTAUDIO_PATH").is_some_and(|value| !value.is_empty())
+        || local_default().is_file()
 }
 
 fn local_default() -> &'static Path {
@@ -126,6 +127,7 @@ pub fn api() -> Result<&'static Api> {
     INSTANCE
         .get_or_init(|| {
             let path = std::env::var_os("VC_PORTAUDIO_PATH")
+                .filter(|value| !value.is_empty())
                 .map_or_else(|| local_default().to_owned(), PathBuf::from);
             Api::load(&path).map_err(|error| format!("{error:#}"))
         })
@@ -237,7 +239,11 @@ impl Api {
             host_kind: host.kind,
             input_channels: info.input_channels,
             output_channels: info.output_channels,
-            rate: info.sample_rate as u32,
+            rate: if info.sample_rate.is_finite() && info.sample_rate > 0.0 {
+                info.sample_rate as u32
+            } else {
+                0
+            },
             input_latency: info.input_latency,
             output_latency: info.output_latency,
         })

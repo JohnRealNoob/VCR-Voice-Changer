@@ -76,8 +76,10 @@ pub fn download_all(folder: &Path) -> Result<()> {
                 "Existing asset {} differs from the original checksum",
                 path.display()
             );
+            println!("Verified {name}");
             continue;
         }
+        println!("Downloading {name}...");
         let temporary = folder.join(format!(".download-{}", Uuid::new_v4()));
         let result: Result<()> = (|| {
             let mut response = agent
@@ -91,6 +93,7 @@ pub fn download_all(folder: &Path) -> Result<()> {
             let hash = digest(response.body_mut().as_reader().take(LIMIT + 1), file)?;
             ensure!(hash == expected, "Checksum mismatch for {name}");
             fs::hard_link(&temporary, &path)?;
+            println!("Saved {name}");
             Ok(())
         })();
         let _ = fs::remove_file(temporary);
