@@ -1,4 +1,5 @@
 use std::{
+    collections::{BTreeSet, VecDeque},
     net::SocketAddr,
     path::PathBuf,
     sync::{
@@ -8,15 +9,31 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::egui::{self, Color32, ComboBox, RichText};
+use eframe::egui::{
+    self, Align, ComboBox, CornerRadius, Id, Layout, RichText, SliderClamping, Stroke, StrokeKind,
+    Vec2,
+};
 
 use crate::{
     audio::{self, LiveAudio},
-    engine::{ModelPaths, SharedEngine},
+    engine::{Engine, ModelPaths, SharedEngine},
     model::{Backend, ConversionSettings},
+    studio::{self, Palette, PillStyle, PortraitCache, ThemeMode},
 };
 
-const AMBER: Color32 = Color32::from_rgb(230, 170, 70);
+const MAX_SPARKLINE_POINTS: usize = 50;
+const WORKSPACE_MAX_WIDTH: f32 = 1240.0;
+const PITCH_DETECTORS: &[(&str, &str)] = &[
+    ("rmvpe_onnx", "RMVPE (ONNX)"),
+    ("rmvpe", "RMVPE (PyTorch)"),
+    ("fcpe_onnx", "FCPE (ONNX)"),
+    ("fcpe", "FCPE (PyTorch)"),
+    ("crepe_tiny_onnx", "CREPE Tiny (ONNX)"),
+    ("crepe_tiny", "CREPE Tiny (PyTorch)"),
+    ("crepe_full_onnx", "CREPE Full (ONNX)"),
+    ("crepe_full", "CREPE Full (PyTorch)"),
+];
+const SAMPLE_RATES: &[u32] = &[16_000, 32_000, 44_100, 48_000, 96_000, 192_000];
 
 pub fn run(
     engine: SharedEngine,
@@ -25,18 +42,15 @@ pub fn run(
 ) -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([800.0, 690.0])
-            .with_min_inner_size([620.0, 520.0]),
+            .with_inner_size([1180.0, 820.0])
+            .with_min_inner_size([760.0, 580.0]),
         ..Default::default()
     };
     eframe::run_native(
         "Voice Changer",
         options,
         Box::new(move |context| {
-            let mut visuals = egui::Visuals::dark();
-            visuals.panel_fill = Color32::from_rgb(17, 21, 26);
-            visuals.selection.bg_fill = Color32::from_rgb(25, 111, 102);
-            context.egui_ctx.set_visuals(visuals);
+            studio::apply_theme(&context.egui_ctx, ThemeMode::Dark);
             Ok(Box::new(Desktop::new(engine, address, server_error)))
         }),
     )
@@ -46,45 +60,217 @@ pub fn run(
 type DeviceList = Vec<(String, cpal::Device)>;
 type ModelLoad = anyhow::Result<()>;
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LibrarySort {
+    Slot,
+    Name,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ManageScreen {
+    List,
+    Upload(u32),
+    DownloadSample(u32),
+    Edit(u32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Modal {
+    ManageModels(ManageScreen),
+    MergeLab,
+    AdvancedSettings,
+    ServerInfo,
+    PassThroughConfirm,
+    QuickLoad,
+    ResetConfirm,
+}
+
+#[derive(Clone)]
+struct SlotView {
+    id: u32,
+    name: String,
+    description: String,
+    credit: String,
+    terms_url: String,
+    model_type: String,
+    version: String,
+    is_onnx: bool,
+    has_exported_onnx: bool,
+    has_index: bool,
+    f0: bool,
+    sampling_rate: u32,
+    embedder: String,
+    emb_channels: i64,
+    icon_path: Option<PathBuf>,
+    speakers: Vec<(i64, String)>,
+    stored: bool,
+    voice_path: PathBuf,
+}
+
+#[derive(Clone)]
+struct SampleView {
+    id: String,
+    name: String,
+    lang: String,
+    terms_url: String,
+    model_type: String,
+    f0: bool,
+}
+
+#[derive(Default, Clone)]
 struct LibrarySnapshot {
-    slots: Vec<(u32, String, bool)>,
+    slots: Vec<SlotView>,
     active: Option<u32>,
-    samples: Vec<(String, String)>,
-    voice: Option<PathBuf>,
+    samples: Vec<SampleView>,
+    gpus: Vec<(i32, String, String)>,
 }
 
 impl LibrarySnapshot {
-    fn from_engine(state: &crate::engine::Engine) -> Self {
+    fn from_engine(state: &Engine) -> Self {
+        let slots = state
+            .slots
+            .iter()
+            .map(|(&id, slot)| {
+                let info = &slot.info;
+                let name = info["name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        slot.paths
+                            .voice
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Voice model")
+                            .to_owned()
+                    });
+                let icon_path = info["iconFile"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .and_then(|file| {
+                        crate::api::filename(file)
+                            .ok()
+                            .and_then(|safe| slot.paths.voice.parent().map(|dir| dir.join(safe)))
+                    })
+                    .filter(|path| path.is_file());
+                let mut speakers: Vec<(i64, String)> = info["speakers"]
+                    .as_object()
+                    .map(|obj| {
+                        obj.iter()
+                            .filter_map(|(k, v)| {
+                                let sid = k.parse::<i64>().ok()?;
+                                let label = v.as_str().unwrap_or(k).to_owned();
+                                Some((sid, label))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                speakers.sort_by_key(|(id, _)| *id);
+
+                let model_type = if crate::slots::is_onnx(&slot.paths.voice) {
+                    info["modelTypeOnnx"]
+                        .as_str()
+                        .or_else(|| info["modelType"].as_str())
+                        .unwrap_or("ONNX RVC")
+                        .to_owned()
+                } else {
+                    info["modelType"]
+                        .as_str()
+                        .unwrap_or("PyTorch RVC")
+                        .to_owned()
+                };
+                let exported = info["modelFileOnnx"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .and_then(|file| slot.paths.voice.parent().map(|dir| dir.join(file)))
+                    .is_some_and(|path| path.is_file());
+
+                SlotView {
+                    id,
+                    name,
+                    description: info["description"].as_str().unwrap_or_default().to_owned(),
+                    credit: info["credit"].as_str().unwrap_or_default().to_owned(),
+                    terms_url: info["termsOfUseUrl"].as_str().unwrap_or_default().to_owned(),
+                    model_type,
+                    version: info["version"].as_str().unwrap_or("v2").to_owned(),
+                    is_onnx: crate::slots::is_onnx(&slot.paths.voice),
+                    has_exported_onnx: exported,
+                    has_index: slot
+                        .paths
+                        .index
+                        .as_ref()
+                        .is_some_and(|path| path.is_file()),
+                    f0: info["f0"].as_bool().unwrap_or(true),
+                    sampling_rate: info["samplingRate"].as_u64().unwrap_or(48_000) as u32,
+                    embedder: info["embedder"]
+                        .as_str()
+                        .unwrap_or("hubert_base")
+                        .to_owned(),
+                    emb_channels: info["embChannels"].as_i64().unwrap_or(256),
+                    icon_path,
+                    speakers,
+                    stored: slot.stored,
+                    voice_path: slot.paths.voice.clone(),
+                }
+            })
+            .collect();
+
+        let samples = state
+            .sample_models
+            .iter()
+            .filter_map(|sample| {
+                Some(SampleView {
+                    id: sample["id"].as_str()?.to_owned(),
+                    name: sample["name"].as_str()?.to_owned(),
+                    lang: sample["lang"].as_str().unwrap_or_default().to_owned(),
+                    terms_url: sample["termsOfUseUrl"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    model_type: sample["modelType"].as_str().unwrap_or("RVC").to_owned(),
+                    f0: sample["f0"].as_bool().unwrap_or(true),
+                })
+            })
+            .collect();
+
+        let gpus = state
+            .gpus
+            .iter()
+            .filter_map(|gpu| {
+                Some((
+                    i32::try_from(gpu["id"].as_i64()?).ok()?,
+                    gpu["name"].as_str()?.to_owned(),
+                    gpu["backend"].as_str().unwrap_or_default().to_owned(),
+                ))
+            })
+            .collect();
+
         Self {
-            slots: state
-                .slots
-                .iter()
-                .map(|(&id, slot)| {
-                    (
-                        id,
-                        slot.info["name"].as_str().unwrap_or_default().to_owned(),
-                        crate::slots::is_onnx(&slot.paths.voice),
-                    )
-                })
-                .collect(),
+            slots,
             active: state.selected_slot,
-            samples: state
-                .sample_models
-                .iter()
-                .filter_map(|sample| {
-                    Some((
-                        sample["id"].as_str()?.to_owned(),
-                        sample["name"].as_str()?.to_owned(),
-                    ))
-                })
-                .collect(),
-            voice: state
-                .selected_slot
-                .and_then(|id| state.slots.get(&id).map(|slot| slot.paths.voice.clone()))
-                .or_else(|| state.paths.as_ref().map(|paths| paths.voice.clone())),
+            samples,
+            gpus,
         }
     }
+
+    fn active_slot(&self) -> Option<&SlotView> {
+        let active = self.active?;
+        self.slots.iter().find(|slot| slot.id == active)
+    }
+
+    fn slot(&self, id: u32) -> Option<&SlotView> {
+        self.slots.iter().find(|slot| slot.id == id)
+    }
+}
+
+#[derive(Default)]
+struct EditDraft {
+    slot_id: Option<u32>,
+    name: String,
+    description: String,
+    credit: String,
+    terms_url: String,
+    speakers_json: String,
 }
 
 struct Desktop {
@@ -95,28 +281,44 @@ struct Desktop {
     loading: Option<(Receiver<ModelLoad>, &'static str, &'static str)>,
     loaded: String,
     error: Option<String>,
+    status: Option<String>,
+
+    theme: ThemeMode,
+    applied_theme: Option<ThemeMode>,
+    sort_by: LibrarySort,
+    portraits: PortraitCache,
+    modal: Option<Modal>,
+
+    // Audio routing (CPAL)
     input: DeviceList,
     output: DeviceList,
     input_index: Option<usize>,
     output_index: Option<usize>,
     monitor_index: Option<usize>,
+    gain: f32,
+    monitor_gain: f32,
+    input_gain: f32,
     audio_preferences_dirty: bool,
+
+    // Audio routing (PortAudio on Windows)
     #[cfg(windows)]
     portaudio_audio: audio::ServerAudio,
     #[cfg(windows)]
     portaudio_dirty: bool,
+    host_api_filter: String,
+
+    // Engine/model state cache (never gated on try_lock during render)
     backend: Backend,
     paths: ModelPaths,
+    quick_paths: ModelPaths,
     pitch_detector: Option<String>,
     use_onnx: bool,
     force_fp32: bool,
-    gain: f32,
-    monitor_gain: f32,
-    input_gain: f32,
     controls: ConversionSettings,
     chunk_size: u32,
     pass_through: bool,
     recording: bool,
+    skip_passthrough_confirm: bool,
     model_ready: bool,
     server_local: bool,
     controls_dirty: bool,
@@ -126,16 +328,26 @@ struct Desktop {
     library: LibrarySnapshot,
     engine_model_key: (Option<u32>, Option<PathBuf>, Backend),
     engine_config_key: (Option<String>, bool, bool),
-    target_slot: u32,
-    library_slot: Option<u32>,
-    sample: Option<String>,
+
+    // Live telemetry cache
+    live_volume: f32,
+    live_processing_ms: f32,
+    live_block_ms: f32,
+    live_buffer_ms: f32,
+    last_meter_sequence: u64,
+    sparkline: VecDeque<f32>,
+
+    // Modal working states
+    manage_show_empty: bool,
+    manage_search: String,
+    upload_voice: PathBuf,
+    upload_index: Option<PathBuf>,
+    sample_lang_filter: String,
     sample_index: bool,
-    merge_slot: Option<u32>,
-    merge_mix: f32,
-    edit_field: &'static str,
-    edit_value: String,
-    edit_loaded: Option<(u32, &'static str)>,
-    status: Option<String>,
+    edit_draft: EditDraft,
+    merge_rows: Vec<(Option<u32>, u32)>,
+    merge_target_slot: u32,
+    server_info_cache: String,
 }
 
 impl Desktop {
@@ -155,13 +367,13 @@ impl Desktop {
             chunk_size,
             pass_through,
             audio,
-            library_slot,
             recording,
             model_ready,
             server_local,
             library,
             engine_model_key,
             engine_config_key,
+            info_json,
         ) = {
             let state = engine.lock().unwrap();
             (
@@ -175,7 +387,6 @@ impl Desktop {
                 state.chunk_size,
                 state.pass_through,
                 state.server_audio.clone(),
-                state.selected_slot,
                 state.recording(),
                 state.ready(),
                 state.local,
@@ -190,6 +401,7 @@ impl Desktop {
                     state.use_onnx,
                     state.force_fp32,
                 ),
+                serde_json::to_string_pretty(&state.info()).unwrap_or_default(),
             )
         };
         if !has_loaded_paths
@@ -204,6 +416,7 @@ impl Desktop {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
+        let quick_paths = paths.clone();
         let mut app = Self {
             engine,
             address,
@@ -212,28 +425,37 @@ impl Desktop {
             loading: None,
             loaded,
             error: None,
+            status: None,
+            theme: ThemeMode::Dark,
+            applied_theme: Some(ThemeMode::Dark),
+            sort_by: LibrarySort::Slot,
+            portraits: PortraitCache::default(),
+            modal: None,
             input: Vec::new(),
             output: Vec::new(),
             input_index: None,
             output_index: None,
             monitor_index: None,
+            gain: audio.output_gain,
+            monitor_gain: audio.monitor_gain,
+            input_gain: audio.input_gain,
             audio_preferences_dirty: false,
             #[cfg(windows)]
             portaudio_audio: audio.clone(),
             #[cfg(windows)]
             portaudio_dirty: false,
+            host_api_filter: "ALL".into(),
             backend,
             paths,
+            quick_paths,
             pitch_detector,
             use_onnx,
             force_fp32,
-            gain: audio.output_gain,
-            monitor_gain: audio.monitor_gain,
-            input_gain: audio.input_gain,
             controls,
             chunk_size,
             pass_through,
             recording,
+            skip_passthrough_confirm: false,
             model_ready,
             server_local,
             controls_dirty: false,
@@ -243,75 +465,86 @@ impl Desktop {
             library,
             engine_model_key,
             engine_config_key,
-            target_slot: 0,
-            library_slot,
-            sample: None,
-            sample_index: false,
-            merge_slot: None,
-            merge_mix: 0.5,
-            edit_field: "name",
-            edit_value: String::new(),
-            edit_loaded: None,
-            status: None,
+            live_volume: 0.0,
+            live_processing_ms: 0.0,
+            live_block_ms: 0.0,
+            live_buffer_ms: 0.0,
+            last_meter_sequence: 0,
+            sparkline: VecDeque::with_capacity(MAX_SPARKLINE_POINTS),
+            manage_show_empty: false,
+            manage_search: String::new(),
+            upload_voice: PathBuf::new(),
+            upload_index: None,
+            sample_lang_filter: "All".into(),
+            sample_index: true,
+            edit_draft: EditDraft::default(),
+            merge_rows: vec![(None, 50), (None, 50)],
+            merge_target_slot: 0,
+            server_info_cache: info_json,
         };
+        app.init_devices(&audio);
+        app
+    }
+
+    fn init_devices(&mut self, audio: &audio::ServerAudio) {
         if portaudio_configured() {
             #[cfg(windows)]
             {
-                if app.portaudio_audio.input_devices.is_empty() {
-                    app.portaudio_audio.input_devices = audio::list_devices(true);
+                if self.portaudio_audio.input_devices.is_empty() {
+                    self.portaudio_audio.input_devices = audio::list_devices(true);
                 }
-                if app.portaudio_audio.output_devices.is_empty() {
-                    app.portaudio_audio.output_devices = audio::list_devices(false);
+                if self.portaudio_audio.output_devices.is_empty() {
+                    self.portaudio_audio.output_devices = audio::list_devices(false);
                 }
                 let before = (
-                    app.portaudio_audio.input_id,
-                    app.portaudio_audio.output_id,
-                    app.portaudio_audio.monitor_id,
-                    app.portaudio_audio.input_name.clone(),
-                    app.portaudio_audio.output_name.clone(),
-                    app.portaudio_audio.monitor_name.clone(),
+                    self.portaudio_audio.input_id,
+                    self.portaudio_audio.output_id,
+                    self.portaudio_audio.monitor_id,
+                    self.portaudio_audio.input_name.clone(),
+                    self.portaudio_audio.output_name.clone(),
+                    self.portaudio_audio.monitor_name.clone(),
                 );
-                resolve_portaudio_devices(&mut app.portaudio_audio);
+                resolve_portaudio_devices(&mut self.portaudio_audio);
                 let after = (
-                    app.portaudio_audio.input_id,
-                    app.portaudio_audio.output_id,
-                    app.portaudio_audio.monitor_id,
-                    app.portaudio_audio.input_name.clone(),
-                    app.portaudio_audio.output_name.clone(),
-                    app.portaudio_audio.monitor_name.clone(),
+                    self.portaudio_audio.input_id,
+                    self.portaudio_audio.output_id,
+                    self.portaudio_audio.monitor_id,
+                    self.portaudio_audio.input_name.clone(),
+                    self.portaudio_audio.output_name.clone(),
+                    self.portaudio_audio.monitor_name.clone(),
                 );
-                let mut state = app.engine.lock().unwrap();
+                let mut state = self.engine.lock().unwrap();
                 if state.server_audio.input_devices.is_empty() {
-                    state.server_audio.input_devices = app.portaudio_audio.input_devices.clone();
+                    state.server_audio.input_devices = self.portaudio_audio.input_devices.clone();
                 }
                 if state.server_audio.output_devices.is_empty() {
-                    state.server_audio.output_devices = app.portaudio_audio.output_devices.clone();
+                    state.server_audio.output_devices = self.portaudio_audio.output_devices.clone();
                 }
                 if before != after {
-                    state.server_audio.input_id = app.portaudio_audio.input_id;
-                    state.server_audio.output_id = app.portaudio_audio.output_id;
-                    state.server_audio.monitor_id = app.portaudio_audio.monitor_id;
-                    state.server_audio.input_name = app.portaudio_audio.input_name.clone();
-                    state.server_audio.output_name = app.portaudio_audio.output_name.clone();
-                    state.server_audio.monitor_name = app.portaudio_audio.monitor_name.clone();
-                    app.save_settings_at = Some(Instant::now() + Duration::from_millis(300));
+                    state.server_audio.input_id = self.portaudio_audio.input_id;
+                    state.server_audio.output_id = self.portaudio_audio.output_id;
+                    state.server_audio.monitor_id = self.portaudio_audio.monitor_id;
+                    state.server_audio.input_name = self.portaudio_audio.input_name.clone();
+                    state.server_audio.output_name = self.portaudio_audio.output_name.clone();
+                    state.server_audio.monitor_name = self.portaudio_audio.monitor_name.clone();
+                    self.save_settings_at = Some(Instant::now() + Duration::from_millis(300));
                 }
             }
         } else {
-            app.refresh_devices();
-            let input_names: Vec<_> = app.input.iter().map(|(name, _)| name.clone()).collect();
-            let output_names: Vec<_> = app.output.iter().map(|(name, _)| name.clone()).collect();
-            app.input_index = audio::resolve_named_index(
+            self.refresh_devices();
+            let input_names: Vec<_> = self.input.iter().map(|(name, _)| name.clone()).collect();
+            let output_names: Vec<_> = self.output.iter().map(|(name, _)| name.clone()).collect();
+            self.input_index = audio::resolve_named_index(
                 &input_names,
                 audio.input_name.as_deref(),
                 audio.input_id,
             );
-            app.output_index = audio::resolve_named_index(
+            self.output_index = audio::resolve_named_index(
                 &output_names,
                 audio.output_name.as_deref(),
                 audio.output_id,
             );
-            app.monitor_index = audio::resolve_named_index(
+            self.monitor_index = audio::resolve_named_index(
                 &output_names,
                 audio.monitor_name.as_deref(),
                 audio.monitor_id,
@@ -322,20 +555,35 @@ impl Desktop {
                     .and_then(|id| list.get(id))
                     .map(|(name, _)| name.as_str())
             }
-            if resolved_id(app.input_index) != audio.input_id
-                || resolved_id(app.output_index) != audio.output_id
-                || resolved_id(app.monitor_index) != audio.monitor_id
-                || resolved_name(&app.input, app.input_index) != audio.input_name.as_deref()
-                || resolved_name(&app.output, app.output_index) != audio.output_name.as_deref()
-                || resolved_name(&app.output, app.monitor_index) != audio.monitor_name.as_deref()
+            if resolved_id(self.input_index) != audio.input_id
+                || resolved_id(self.output_index) != audio.output_id
+                || resolved_id(self.monitor_index) != audio.monitor_id
+                || resolved_name(&self.input, self.input_index) != audio.input_name.as_deref()
+                || resolved_name(&self.output, self.output_index) != audio.output_name.as_deref()
+                || resolved_name(&self.output, self.monitor_index) != audio.monitor_name.as_deref()
             {
-                app.audio_preferences_dirty = true;
+                self.audio_preferences_dirty = true;
             }
         }
-        app
     }
 
     fn refresh_devices(&mut self) {
+        if portaudio_configured() {
+            #[cfg(windows)]
+            {
+                let input_devices = audio::list_devices(true);
+                let output_devices = audio::list_devices(false);
+                self.portaudio_audio.input_devices = input_devices.clone();
+                self.portaudio_audio.output_devices = output_devices.clone();
+                resolve_portaudio_devices(&mut self.portaudio_audio);
+                if let Ok(mut state) = self.engine.try_lock() {
+                    state.server_audio.input_devices = input_devices;
+                    state.server_audio.output_devices = output_devices;
+                }
+                self.portaudio_dirty = true;
+            }
+            return;
+        }
         let selected_name = |list: &DeviceList, index: Option<usize>| -> Option<String> {
             index
                 .and_then(|i| list.get(i))
@@ -365,9 +613,17 @@ impl Desktop {
         }
     }
 
-    fn apply_fields(&mut self, state: &mut crate::engine::Engine, pull_non_dirty: bool) -> bool {
+    fn apply_fields(&mut self, state: &mut Engine, pull_non_dirty: bool) -> bool {
         let mut persist = false;
         if self.controls_dirty {
+            self.controls.transpose = self.controls.transpose.clamp(-50, 50);
+            self.controls.formant = self.controls.formant.clamp(-24.0, 24.0);
+            self.controls.index_ratio = self.controls.index_ratio.clamp(0.0, 1.0);
+            self.controls.protect = self.controls.protect.clamp(0.0, 0.5);
+            self.controls.silence_db = self.controls.silence_db.clamp(-120.0, 0.0);
+            self.controls.overlap_seconds = self.controls.overlap_seconds.clamp(0.0, 0.25);
+            self.controls.context_seconds = self.controls.context_seconds.clamp(0.0, 5.0);
+            self.chunk_size = self.chunk_size.clamp(1, 1024);
             if state.settings != self.controls || state.chunk_size != self.chunk_size {
                 state.settings = self.controls;
                 state.chunk_size = self.chunk_size;
@@ -410,6 +666,9 @@ impl Desktop {
                         .and_then(|id| list.get(id))
                         .map(|(name, _)| name.clone())
                 };
+                self.input_gain = self.input_gain.clamp(0.0, 10.0);
+                self.gain = self.gain.clamp(0.0, 10.0);
+                self.monitor_gain = self.monitor_gain.clamp(0.0, 10.0);
                 state.server_audio.input_id = id(self.input_index);
                 state.server_audio.output_id = id(self.output_index);
                 state.server_audio.monitor_id = id(self.monitor_index);
@@ -432,6 +691,10 @@ impl Desktop {
         if use_portaudio {
             if self.portaudio_dirty {
                 let enabled = state.server_audio.enabled;
+                self.portaudio_audio.input_gain = self.portaudio_audio.input_gain.clamp(0.0, 10.0);
+                self.portaudio_audio.output_gain = self.portaudio_audio.output_gain.clamp(0.0, 10.0);
+                self.portaudio_audio.monitor_gain =
+                    self.portaudio_audio.monitor_gain.clamp(0.0, 10.0);
                 state.server_audio = self.portaudio_audio.clone();
                 state.server_audio.enabled = enabled;
                 self.portaudio_dirty = false;
@@ -484,7 +747,6 @@ impl Desktop {
             } else {
                 self.loaded.clear();
             }
-            self.library_slot = state.selected_slot;
         }
         let current_config_key = (
             state.pitch_detector.clone(),
@@ -494,29 +756,50 @@ impl Desktop {
         if current_config_key != self.engine_config_key && self.loading.is_none() {
             self.sync_config_from_engine(&state);
         }
+    }
 
-        if let Some(active) = self.library.active {
-            if self.edit_loaded != Some((active, self.edit_field))
-                && let Some(slot) = state.slots.get(&active)
-            {
-                let value = &slot.info[self.edit_field];
-                self.edit_value = value
-                    .as_str()
-                    .map_or_else(|| value.to_string(), str::to_owned);
-                self.edit_loaded = Some((active, self.edit_field));
-            }
-        } else {
-            self.edit_loaded = None;
-        }
-
-        if let Some(id) = self.merge_slot
-            && !self
-                .library
-                .slots
-                .iter()
-                .any(|(slot_id, _, is_onnx)| *slot_id == id && !*is_onnx)
+    fn sync_from_reset(&mut self, state: &Engine) {
+        self.sync_config_from_engine(state);
+        self.controls = state.settings;
+        self.chunk_size = state.chunk_size;
+        self.pass_through = state.pass_through;
+        self.recording = state.recording();
+        self.backend = state.backend;
+        self.paths = state.paths.clone().unwrap_or_default();
+        self.quick_paths = self.paths.clone();
+        self.loaded.clear();
+        self.model_ready = state.ready();
+        self.server_local = state.local;
+        self.library = LibrarySnapshot::from_engine(state);
+        self.engine_model_key = (
+            state.selected_slot,
+            state.paths.as_ref().map(|p| p.voice.clone()),
+            state.backend,
+        );
+        self.controls_dirty = false;
+        self.pass_through_dirty = false;
+        self.recording_dirty = false;
+        self.audio_preferences_dirty = false;
+        self.save_settings_at = None;
+        self.host_api_filter = "ALL".into();
+        self.sparkline.clear();
+        self.last_meter_sequence = 0;
+        self.live_volume = 0.0;
+        self.live_processing_ms = 0.0;
+        self.live_block_ms = 0.0;
+        self.live_buffer_ms = 0.0;
+        #[cfg(windows)]
         {
-            self.merge_slot = None;
+            self.portaudio_audio = state.server_audio.clone();
+            self.portaudio_dirty = false;
+        }
+        if !portaudio_configured() {
+            self.input_index = None;
+            self.output_index = None;
+            self.monitor_index = None;
+            self.input_gain = state.server_audio.input_gain;
+            self.gain = state.server_audio.output_gain;
+            self.monitor_gain = state.server_audio.monitor_gain;
         }
     }
 
@@ -534,46 +817,7 @@ impl Desktop {
         }
     }
 
-    fn file_picker(
-        ui: &mut egui::Ui,
-        title: &str,
-        path: &mut PathBuf,
-        filter_name: &str,
-        formats: &[&str],
-    ) -> bool {
-        let mut picked = false;
-        ui.label(title);
-        if ui.button("Browse...").clicked()
-            && let Some(file) = rfd::FileDialog::new()
-                .add_filter(filter_name, formats)
-                .pick_file()
-        {
-            *path = file;
-            picked = true;
-        }
-        if path.as_os_str().is_empty() {
-            ui.label(RichText::new("Select a file").weak());
-        } else {
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("Select a file");
-            ui.label(RichText::new(name).weak())
-                .on_hover_text(path.display().to_string());
-            if !path.is_file() {
-                ui.colored_label(AMBER, "(missing)");
-            }
-        }
-        picked
-    }
-
-    fn model_picker(ui: &mut egui::Ui, title: &str, path: &mut PathBuf, formats: &[&str]) {
-        ui.horizontal(|ui| {
-            Self::file_picker(ui, title, path, "Model", formats);
-        });
-    }
-
-    fn sync_config_from_engine(&mut self, state: &crate::engine::Engine) {
+    fn sync_config_from_engine(&mut self, state: &Engine) {
         self.pitch_detector = state.pitch_detector.clone();
         self.use_onnx = state.use_onnx;
         self.force_fp32 = state.force_fp32;
@@ -582,23 +826,6 @@ impl Desktop {
             state.use_onnx,
             state.force_fp32,
         );
-    }
-
-    fn load(&mut self) {
-        let mut paths = self.paths.clone();
-        paths.pitch = paths.pitch.filter(|p| !p.as_os_str().is_empty());
-        let backend = self.backend;
-        let pitch_detector = self.pitch_detector.clone();
-        self.model_task("Loading model...", "Model loaded", move |engine| {
-            let force_fp32 = engine.lock().unwrap().force_fp32;
-            let configured = paths.configured(pitch_detector.as_deref(), force_fp32)?;
-            let model = configured.open(backend)?;
-            let mut state = engine.lock().unwrap();
-            state.pitch_detector = pitch_detector;
-            state.change_model(configured, backend, model, None);
-            state.save_settings()?;
-            Ok(())
-        });
     }
 
     fn model_task(
@@ -643,7 +870,6 @@ impl Desktop {
                         .to_string_lossy()
                         .into_owned();
                     self.paths = paths.clone();
-                    self.backend = state.backend;
                 } else {
                     self.loaded.clear();
                     if let Some(detector) = state.pitch_detector.as_deref()
@@ -652,7 +878,7 @@ impl Desktop {
                         self.paths.pitch = preview.pitch;
                     }
                 }
-                self.library_slot = state.selected_slot;
+                self.backend = state.backend;
                 self.model_ready = state.ready();
                 self.library = LibrarySnapshot::from_engine(&state);
                 self.engine_model_key = (
@@ -666,6 +892,7 @@ impl Desktop {
             Ok(Err(error)) => {
                 let state = engine.lock().unwrap();
                 self.sync_config_from_engine(&state);
+                self.backend = state.backend;
                 self.error = Some(format!("{error:#}"));
                 self.status = None;
                 self.loading = None;
@@ -674,6 +901,7 @@ impl Desktop {
             Err(TryRecvError::Disconnected) => {
                 let state = engine.lock().unwrap();
                 self.sync_config_from_engine(&state);
+                self.backend = state.backend;
                 self.error = Some("Model operation stopped unexpectedly.".into());
                 self.status = None;
                 self.loading = None;
@@ -681,273 +909,42 @@ impl Desktop {
         }
     }
 
-    fn model_library(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            slot_picker(
-                ui,
-                "Model slot",
-                &self.library.slots,
-                true,
-                &mut self.library_slot,
-            );
-            if ui
-                .add_enabled(self.library_slot.is_some(), egui::Button::new("Select"))
-                .clicked()
-                && let Some(slot) = self.library_slot
-            {
-                let backend = self.backend;
-                self.model_task("Selecting model...", "Model selected", move |engine| {
-                    crate::management::select_model_with_backend(
-                        engine,
-                        i64::from(slot),
-                        Some(backend),
-                        true,
-                    )
-                });
-            }
-            if ui
-                .add_enabled(self.library.voice.is_some(), egui::Button::new("Unload"))
-                .clicked()
-            {
-                self.model_task("Unloading model...", "Model unloaded", |engine| {
-                    crate::management::select_model(engine, -1, true)
-                });
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::DragValue::new(&mut self.target_slot)
-                    .range(0..=crate::slots::SLOT_COUNT - 1)
-                    .prefix("Install slot "),
-            );
-            let label = if self
-                .library
-                .slots
-                .iter()
-                .any(|(id, _, _)| *id == self.target_slot)
-            {
-                "Replace slot with selected files"
-            } else {
-                "Install selected files"
-            };
-            if ui
-                .add_enabled(
-                    !self.paths.voice.as_os_str().is_empty(),
-                    egui::Button::new(label),
-                )
-                .clicked()
-            {
-                let mut paths = self.paths.clone();
-                paths.pitch = paths.pitch.filter(|p| !p.as_os_str().is_empty());
-                let target = self.target_slot;
-                let backend = self.backend;
-                let pitch_detector = self.pitch_detector.clone();
-                self.model_task("Installing model...", "Model installed", move |engine| {
-                    if pitch_detector.is_none() {
-                        engine.lock().unwrap().pitch_detector = None;
-                    }
-                    crate::management::install_local(engine, target, &paths, backend)
-                });
-            }
-        });
-        if !self.library.samples.is_empty() {
-            ui.horizontal(|ui| {
-                let selected = self
-                    .sample
-                    .as_deref()
-                    .and_then(|id| {
-                        self.library
-                            .samples
-                            .iter()
-                            .find(|(available, _)| available == id)
-                            .map(|(_, name)| name.as_str())
-                    })
-                    .unwrap_or("Select a sample");
-                ComboBox::from_label("Sample catalog")
-                    .selected_text(selected)
-                    .show_ui(ui, |ui| {
-                        for (id, name) in &self.library.samples {
-                            ui.selectable_value(&mut self.sample, Some(id.clone()), name);
-                        }
-                    });
-                ui.checkbox(&mut self.sample_index, "Include index");
-                if ui
-                    .add_enabled(self.sample.is_some(), egui::Button::new("Install sample"))
-                    .clicked()
-                    && let Some(id) = self.sample.clone()
-                {
-                    let (target, use_index, backend) =
-                        (self.target_slot, self.sample_index, self.backend);
-                    self.model_task(
-                        "Downloading and installing sample...",
-                        "Sample installed",
-                        move |engine| {
-                            crate::management::install_sample(
-                                engine, target, &id, use_index, backend,
-                            )
-                        },
-                    );
-                }
-            });
+    fn poll_live_meter(&mut self) {
+        let Some(live) = &self.live else {
+            return;
+        };
+        if let Some(error) = live.take_error() {
+            self.error = Some(error);
+            self.live = None;
+            return;
         }
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(
-                    self.library.active.is_some(),
-                    egui::Button::new("Save conversion defaults"),
-                )
-                .clicked()
-            {
-                self.flush_pending(true);
-                self.model_task("Saving defaults...", "Slot defaults saved", |engine| {
-                    engine.lock().unwrap().save_defaults()
-                });
+        let (volume, proc_s, block_s, buffer_s, seq) = {
+            let meter = live.meter.lock().unwrap();
+            (
+                meter.volume,
+                meter.processing_seconds,
+                meter.block_seconds,
+                meter.buffer_seconds,
+                meter.sequence,
+            )
+        };
+        self.live_volume = volume;
+        self.live_processing_ms = (proc_s * 1000.0) as f32;
+        self.live_block_ms = (block_s * 1000.0) as f32;
+        self.live_buffer_ms = (buffer_s * 1000.0) as f32;
+        if seq != self.last_meter_sequence {
+            self.last_meter_sequence = seq;
+            if self.sparkline.len() >= MAX_SPARKLINE_POINTS {
+                self.sparkline.pop_front();
             }
-            if let Some(voice) = self
-                .library
-                .voice
-                .as_ref()
-                .filter(|path| !crate::slots::is_onnx(path))
-                && ui.button("Export ONNX...").clicked()
-                && let Some(output) = rfd::FileDialog::new()
-                    .add_filter("ONNX", &["onnx"])
-                    .set_file_name(
-                        voice
-                            .with_extension("onnx")
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy(),
-                    )
-                    .save_file()
-            {
-                let voice = voice.clone();
-                self.model_task("Exporting ONNX...", "ONNX export saved", move |_| {
-                    anyhow::ensure!(
-                        !crate::slots::is_redirect(&output)?,
-                        "Invalid ONNX export path"
-                    );
-                    crate::slots::atomic_write(&output, &crate::rvc::export(&voice)?)
-                });
-            }
-        });
-        if let Some(active) = self.library.active {
-            ui.collapsing("Edit slot information", |ui| {
-                ComboBox::from_id_salt("slot field")
-                    .selected_text(self.edit_field)
-                    .show_ui(ui, |ui| {
-                        for field in ["name", "description", "credit", "termsOfUseUrl", "speakers"]
-                        {
-                            ui.selectable_value(&mut self.edit_field, field, field);
-                        }
-                    });
-                if ui.button("Read current value").clicked() {
-                    if let Ok(state) = self.engine.try_lock()
-                        && let Some(slot) = state.slots.get(&active)
-                    {
-                        let value = &slot.info[self.edit_field];
-                        self.edit_value = value
-                            .as_str()
-                            .map_or_else(|| value.to_string(), str::to_owned);
-                        self.edit_loaded = Some((active, self.edit_field));
-                    } else {
-                        self.edit_loaded = None;
-                        ui.ctx().request_repaint();
-                    }
-                }
-                ui.text_edit_singleline(&mut self.edit_value);
-                if ui.button("Save slot information").clicked() {
-                    let (field, text) = (self.edit_field, self.edit_value.clone());
-                    self.model_task(
-                        "Saving slot information...",
-                        "Slot information saved",
-                        move |engine| {
-                            let value = if field == "speakers" {
-                                let parsed: serde_json::Value = serde_json::from_str(&text)?;
-                                anyhow::ensure!(
-                                    parsed.is_object(),
-                                    "Speakers must be a JSON object"
-                                );
-                                parsed
-                            } else {
-                                serde_json::json!(text)
-                            };
-                            let mut state = engine.lock().unwrap();
-                            let slot = state
-                                .slots
-                                .get_mut(&active)
-                                .ok_or_else(|| anyhow::anyhow!("Slot is empty"))?;
-                            slot.update_info([(field, value)])
-                        },
-                    );
-                }
-            });
-        }
-        if let Some(voice) = self
-            .library
-            .voice
-            .clone()
-            .filter(|path| !crate::slots::is_onnx(path))
-        {
-            ui.collapsing("Merge checkpoints", |ui| {
-                slot_picker(
-                    ui,
-                    "Second model",
-                    &self.library.slots,
-                    false,
-                    &mut self.merge_slot,
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.merge_mix, 0.0..=1.0).text("Second model weight"),
-                );
-                if ui
-                    .add_enabled(
-                        self.merge_slot.is_some(),
-                        egui::Button::new("Save merged checkpoint..."),
-                    )
-                    .clicked()
-                    && let Some(id) = self.merge_slot
-                    && let Some(output) = rfd::FileDialog::new()
-                        .add_filter("PyTorch checkpoints", &["pth"])
-                        .set_file_name("merged.pth")
-                        .save_file()
-                {
-                    let mix = self.merge_mix;
-                    self.model_task(
-                        "Merging checkpoints...",
-                        "Merged checkpoint saved",
-                        move |engine| {
-                            anyhow::ensure!(
-                                !crate::slots::is_redirect(&output)?,
-                                "Invalid merged checkpoint path"
-                            );
-                            let other = engine
-                                .lock()
-                                .unwrap()
-                                .slots
-                                .get(&id)
-                                .map(|slot| slot.paths.voice.clone())
-                                .ok_or_else(|| anyhow::anyhow!("Second slot is empty"))?;
-                            let merged = crate::checkpoint::Checkpoint::merge(&[
-                                (voice, 1.0 - mix),
-                                (other, mix),
-                            ])?;
-                            let temp =
-                                output.with_file_name(format!(".merge-{}", uuid::Uuid::new_v4()));
-                            merged.save_pytorch(&temp)?;
-                            if let Err(error) = std::fs::rename(&temp, &output) {
-                                let _ = std::fs::remove_file(&temp);
-                                return Err(error.into());
-                            }
-                            Ok(())
-                        },
-                    );
-                }
-            });
+            self.sparkline.push_back(self.live_processing_ms);
         }
     }
 
     fn start(&mut self) -> anyhow::Result<()> {
         self.flush_pending(true);
+        self.sparkline.clear();
+        self.last_meter_sequence = 0;
         #[cfg(windows)]
         if crate::portaudio::configured() {
             let settings = self.portaudio_audio.clone();
@@ -986,511 +983,2565 @@ impl Desktop {
         Ok(())
     }
 
-    fn audio_devices(&mut self, ui: &mut egui::Ui) {
-        #[cfg(windows)]
-        if crate::portaudio::configured() {
-            self.portaudio_devices(ui);
-            return;
+    fn stop_conversion(&mut self) {
+        self.live = None;
+        self.server_local = false;
+        self.live_volume = 0.0;
+        self.live_processing_ms = 0.0;
+    }
+
+    fn model_idle(&self) -> bool {
+        self.loading.is_none() && self.live.is_none() && !self.server_local
+    }
+
+    fn converting(&self) -> bool {
+        self.live.is_some() || self.server_local
+    }
+
+    fn open_edit_modal(&mut self, slot: &SlotView) {
+        let speakers_json = if slot.speakers.is_empty() {
+            String::from("{\"0\": \"target\"}")
+        } else {
+            let map: serde_json::Map<String, serde_json::Value> = slot
+                .speakers
+                .iter()
+                .map(|(id, label)| (id.to_string(), serde_json::json!(label)))
+                .collect();
+            serde_json::to_string(&map).unwrap_or_else(|_| String::from("{\"0\": \"target\"}"))
+        };
+        self.edit_draft = EditDraft {
+            slot_id: Some(slot.id),
+            name: slot.name.clone(),
+            description: slot.description.clone(),
+            credit: slot.credit.clone(),
+            terms_url: slot.terms_url.clone(),
+            speakers_json,
+        };
+        self.modal = Some(Modal::ManageModels(ManageScreen::Edit(slot.id)));
+    }
+
+    fn render_header(&mut self, ctx: &egui::Context, palette: &Palette) {
+        egui::TopBottomPanel::top("studio-header")
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.page)
+                    .stroke(Stroke::new(1.0, palette.line))
+                    .inner_margin(egui::Margin::symmetric(16, 10)),
+            )
+            .show(ctx, |ui| {
+                centered_workspace(ui, WORKSPACE_MAX_WIDTH, |ui| {
+                    ui.horizontal(|ui| {
+                        studio::paint_brand_icon(ui, palette, 30.0);
+                        ui.label(
+                            RichText::new("Voice Changer")
+                                .size(17.0)
+                                .strong()
+                                .color(palette.ink),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if studio::pill_button(ui, palette, "Quit", PillStyle::Secondary, true)
+                                .clicked()
+                            {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                            if studio::pill_button(
+                                ui,
+                                palette,
+                                "Reset settings",
+                                PillStyle::Secondary,
+                                self.model_idle(),
+                            )
+                            .clicked()
+                            {
+                                self.modal = Some(Modal::ResetConfirm);
+                            }
+                            if studio::pill_button(
+                                ui,
+                                palette,
+                                self.theme.label(),
+                                PillStyle::Secondary,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                self.theme.toggle();
+                            }
+                            studio::badge(
+                                ui,
+                                palette,
+                                &format!("v{} · rust", env!("CARGO_PKG_VERSION")),
+                                palette.muted,
+                            );
+                        });
+                    });
+                });
+            });
+    }
+
+    fn render_intro_and_banners(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        ui.add_space(4.0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new("Voice Changer")
+                    .size(28.0)
+                    .strong()
+                    .color(palette.ink),
+            );
+            ui.label(
+                RichText::new("Choose a voice model, tune your sound, and convert live audio.")
+                    .size(13.5)
+                    .color(palette.muted),
+            );
+        });
+        ui.add_space(14.0);
+
+        if let Some((_, busy, _)) = &self.loading {
+            studio::subcard_frame(palette).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(*busy).color(palette.ink));
+                });
+            });
+            ui.add_space(8.0);
+        } else if let Some(status) = self.status.clone() {
+            studio::subcard_frame(palette).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(status).color(palette.live));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("Dismiss").clicked() {
+                            self.status = None;
+                        }
+                    });
+                });
+            });
+            ui.add_space(8.0);
         }
-        let old = (
-            self.input_index,
-            self.output_index,
-            self.monitor_index,
-            self.input_gain,
-            self.gain,
-            self.monitor_gain,
-        );
-        ui.add_enabled_ui(self.live.is_none() && !self.server_local, |ui| {
-            device_picker(
-                ui,
-                "Microphone",
-                "System default",
-                &self.input,
-                &mut self.input_index,
-            );
-            device_picker(
-                ui,
-                "Output",
-                "System default",
-                &self.output,
-                &mut self.output_index,
-            );
-            device_picker(ui, "Monitor", "Off", &self.output, &mut self.monitor_index);
-            if ui.button("Refresh devices").clicked() {
-                self.refresh_devices();
+
+        let mut dismiss_error = false;
+        if let Some(error) = &self.error {
+            egui::Frame::new()
+                .fill(palette.error.gamma_multiply(0.14))
+                .stroke(Stroke::new(1.0, palette.error))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(error).color(palette.error));
+                        if ui.small_button("Dismiss").clicked() {
+                            dismiss_error = true;
+                        }
+                    });
+                });
+            ui.add_space(8.0);
+        }
+        if dismiss_error {
+            self.error = None;
+        }
+
+        if let Some(error) = self.server_error.lock().unwrap().as_ref() {
+            egui::Frame::new()
+                .fill(palette.error.gamma_multiply(0.14))
+                .stroke(Stroke::new(1.0, palette.error))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("Client API failed to start: {error}"))
+                            .color(palette.error),
+                    );
+                });
+            ui.add_space(8.0);
+        }
+    }
+
+    fn render_voice_library_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, palette: &Palette) {
+        studio::card_frame(palette, false).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Voice library")
+                        .size(17.0)
+                        .strong()
+                        .color(palette.ink),
+                );
+                studio::badge(
+                    ui,
+                    palette,
+                    &format!("{}", self.library.slots.len()),
+                    palette.muted,
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if studio::pill_button(
+                        ui,
+                        palette,
+                        "Manage models",
+                        PillStyle::Secondary,
+                        self.model_idle(),
+                    )
+                    .clicked()
+                    {
+                        self.modal = Some(Modal::ManageModels(ManageScreen::List));
+                    }
+                });
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Sort:").size(12.5).color(palette.muted));
+                if studio::pill_button(
+                    ui,
+                    palette,
+                    "Slot",
+                    if self.sort_by == LibrarySort::Slot {
+                        PillStyle::Active
+                    } else {
+                        PillStyle::Secondary
+                    },
+                    true,
+                )
+                .clicked()
+                {
+                    self.sort_by = LibrarySort::Slot;
+                }
+                if studio::pill_button(
+                    ui,
+                    palette,
+                    "Name",
+                    if self.sort_by == LibrarySort::Name {
+                        PillStyle::Active
+                    } else {
+                        PillStyle::Secondary
+                    },
+                    true,
+                )
+                .clicked()
+                {
+                    self.sort_by = LibrarySort::Name;
+                }
+            });
+            ui.add_space(10.0);
+
+            if self.library.slots.is_empty() {
+                studio::subcard_frame(palette).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(28.0);
+                        ui.label(
+                            RichText::new("No stored voice models yet.")
+                                .size(14.5)
+                                .strong()
+                                .color(palette.ink),
+                        );
+                        ui.label(
+                            RichText::new("Install a model into a slot or quick-load a .pth / .onnx file.")
+                                .size(12.5)
+                                .color(palette.muted),
+                        );
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if studio::pill_button(
+                                ui,
+                                palette,
+                                "Quick load file...",
+                                PillStyle::Primary,
+                                self.model_idle(),
+                            )
+                            .clicked()
+                            {
+                                self.quick_paths = self.paths.clone();
+                                self.modal = Some(Modal::QuickLoad);
+                            }
+                            if studio::pill_button(
+                                ui,
+                                palette,
+                                "Manage models",
+                                PillStyle::Secondary,
+                                self.model_idle(),
+                            )
+                            .clicked()
+                            {
+                                self.modal = Some(Modal::ManageModels(ManageScreen::List));
+                            }
+                        });
+                        ui.add_space(28.0);
+                    });
+                });
+                return;
+            }
+
+            let mut sorted = self.library.slots.clone();
+            match self.sort_by {
+                LibrarySort::Slot => sorted.sort_by_key(|slot| slot.id),
+                LibrarySort::Name => sorted.sort_by(|a, b| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                        .then_with(|| a.id.cmp(&b.id))
+                }),
+            }
+
+            let avail_w = ui.available_width().max(240.0);
+            let cols = ((avail_w + 10.0) / 122.0).floor().clamp(2.0, 5.0) as usize;
+            let spacing = 10.0;
+            let card_w = ((avail_w - spacing * (cols as f32 - 1.0)) / cols as f32).max(100.0);
+            let art_h = card_w * 0.92;
+            let idle = self.model_idle();
+            let active_id = self.library.active;
+            let mut clicked_slot: Option<u32> = None;
+
+            egui::ScrollArea::vertical()
+                .id_salt("voice-library-grid")
+                .max_height(352.0)
+                .show(ui, |ui| {
+                    for row in sorted.chunks(cols) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = spacing;
+                            for slot in row {
+                                let is_active = active_id == Some(slot.id);
+                                let card_h = art_h + 48.0;
+                                let (card_rect, response) = ui.allocate_exact_size(
+                                    Vec2::new(card_w, card_h),
+                                    if idle && !is_active {
+                                        egui::Sense::click()
+                                    } else {
+                                        egui::Sense::hover()
+                                    },
+                                );
+                                if ui.is_rect_visible(card_rect) {
+                                    let bg = if is_active {
+                                        palette.tint
+                                    } else if response.hovered() && idle {
+                                        palette.tint.gamma_multiply(0.55)
+                                    } else {
+                                        palette.page
+                                    };
+                                    let border = if is_active {
+                                        Stroke::new(2.0, palette.accent)
+                                    } else if response.hovered() && idle {
+                                        Stroke::new(1.0, palette.accent)
+                                    } else {
+                                        Stroke::new(1.0, palette.line)
+                                    };
+                                    let painter = ui.painter();
+                                    painter.rect_filled(card_rect, CornerRadius::same(12), bg);
+                                    painter.rect_stroke(
+                                        card_rect,
+                                        CornerRadius::same(12),
+                                        border,
+                                        StrokeKind::Inside,
+                                    );
+
+                                    let art_rect = egui::Rect::from_min_size(
+                                        card_rect.min + Vec2::splat(6.0),
+                                        Vec2::new(card_w - 12.0, art_h - 6.0),
+                                    );
+                                    let texture = slot
+                                        .icon_path
+                                        .as_deref()
+                                        .and_then(|path| self.portraits.get_or_load(ctx, path));
+                                    studio::paint_portrait(
+                                        painter,
+                                        art_rect,
+                                        texture.as_ref(),
+                                        palette,
+                                        is_active,
+                                        8,
+                                    );
+
+                                    if is_active {
+                                        let badge_center = egui::pos2(
+                                            art_rect.right() - 12.0,
+                                            art_rect.top() + 12.0,
+                                        );
+                                        painter.circle_filled(badge_center, 9.0, palette.accent);
+                                        painter.line_segment(
+                                            [
+                                                badge_center + Vec2::new(-3.5, 0.2),
+                                                badge_center + Vec2::new(-1.0, 3.0),
+                                            ],
+                                            Stroke::new(2.0, palette.on_accent),
+                                        );
+                                        painter.line_segment(
+                                            [
+                                                badge_center + Vec2::new(-1.0, 3.0),
+                                                badge_center + Vec2::new(4.0, -3.0),
+                                            ],
+                                            Stroke::new(2.0, palette.on_accent),
+                                        );
+                                    }
+
+                                    let text_rect = egui::Rect::from_min_max(
+                                        egui::pos2(card_rect.left() + 8.0, art_rect.bottom() + 6.0),
+                                        egui::pos2(card_rect.right() - 8.0, card_rect.bottom() - 6.0),
+                                    );
+                                    let name = truncate_chars(&slot.name, 16);
+                                    painter.text(
+                                        text_rect.left_top(),
+                                        egui::Align2::LEFT_TOP,
+                                        name,
+                                        egui::FontId::proportional(13.0),
+                                        palette.ink,
+                                    );
+                                    let sub = format!("#{} · {}", slot.id, slot.version);
+                                    painter.text(
+                                        egui::pos2(text_rect.left(), text_rect.top() + 19.0),
+                                        egui::Align2::LEFT_TOP,
+                                        sub,
+                                        egui::FontId::proportional(11.0),
+                                        palette.muted,
+                                    );
+                                }
+                                let clicked = response.clicked();
+                                response.on_hover_text(format!(
+                                    "#{} {} ({}, {} Hz)",
+                                    slot.id, slot.name, slot.model_type, slot.sampling_rate
+                                ));
+                                if clicked && idle && !is_active {
+                                    clicked_slot = Some(slot.id);
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                    }
+                });
+
+            if let Some(slot_id) = clicked_slot {
+                let backend = self.backend;
+                self.model_task("Selecting model...", "Model selected", move |engine| {
+                    crate::management::select_model_with_backend(
+                        engine,
+                        i64::from(slot_id),
+                        Some(backend),
+                        true,
+                    )
+                });
             }
         });
-        ui.add(egui::Slider::new(&mut self.input_gain, 0.0..=2.0).text("Input gain"));
-        ui.add(egui::Slider::new(&mut self.gain, 0.0..=2.0).text("Output gain"));
-        if self.monitor_index.is_some() {
-            ui.add(egui::Slider::new(&mut self.monitor_gain, 0.0..=2.0).text("Monitor gain"));
+    }
+
+    fn render_live_conversion_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: &Palette,
+    ) {
+        let active_slot = self.library.active_slot().cloned();
+        let wide_inner = ui.available_width() >= 520.0;
+
+        studio::card_frame(palette, true).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Live conversion")
+                        .size(17.0)
+                        .strong()
+                        .color(palette.ink),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (status_text, dot_color) = if self.live.is_some() {
+                        ("Converting", palette.live)
+                    } else if self.server_local {
+                        ("API active", palette.accent)
+                    } else {
+                        ("Idle", palette.muted)
+                    };
+                    ui.label(RichText::new(status_text).size(12.5).color(dot_color).strong());
+                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot_rect.center(), 4.5, dot_color);
+                });
+            });
+            ui.add_space(10.0);
+
+            if wide_inner {
+                let total_w = ui.available_width();
+                let gap = 16.0;
+                let left_w = ((total_w - gap) * 0.4).clamp(180.0, 260.0);
+                let right_w = (total_w - gap - left_w).max(240.0);
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(left_w);
+                        self.render_live_telemetry_panel(ui, ctx, palette, active_slot.as_ref());
+                    });
+                    ui.add_space(gap);
+                    ui.vertical(|ui| {
+                        ui.set_width(right_w);
+                        self.render_live_controls_panel(ui, palette, active_slot.as_ref());
+                    });
+                });
+            } else {
+                self.render_live_telemetry_panel(ui, ctx, palette, active_slot.as_ref());
+                ui.add_space(12.0);
+                self.render_live_controls_panel(ui, palette, active_slot.as_ref());
+            }
+        });
+    }
+
+    fn render_live_telemetry_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: &Palette,
+        active_slot: Option<&SlotView>,
+    ) {
+        studio::subcard_frame(palette).show(ui, |ui| {
+            let portrait_w = ui.available_width().max(120.0);
+            let portrait_h = (portrait_w * 0.68).clamp(96.0, 168.0);
+            let (rect, _) =
+                ui.allocate_exact_size(Vec2::new(portrait_w, portrait_h), egui::Sense::hover());
+            let texture = active_slot
+                .and_then(|slot| slot.icon_path.as_deref())
+                .and_then(|path| self.portraits.get_or_load(ctx, path));
+            studio::paint_portrait(
+                ui.painter(),
+                rect,
+                texture.as_ref(),
+                palette,
+                self.converting(),
+                10,
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if let Some(slot) = active_slot {
+                    studio::badge(ui, palette, &slot.model_type, palette.ink);
+                    studio::badge(ui, palette, &slot.version, palette.muted);
+                    studio::badge(
+                        ui,
+                        palette,
+                        if slot.f0 { "F0" } else { "No F0" },
+                        palette.muted,
+                    );
+                } else if self.pass_through {
+                    studio::badge(ui, palette, "Pass-through", palette.accent);
+                } else {
+                    studio::badge(ui, palette, "No model", palette.muted);
+                }
+            });
+            if let Some(slot) = active_slot {
+                if !slot.credit.is_empty() {
+                    ui.label(
+                        RichText::new(format!("Credit: {}", slot.credit))
+                            .size(11.5)
+                            .color(palette.muted),
+                    );
+                }
+                if is_safe_http_url(&slot.terms_url)
+                    && ui
+                        .link(RichText::new("terms of use").size(12.0).color(palette.accent))
+                        .clicked()
+                {
+                    ctx.open_url(egui::OpenUrl::new_tab(&slot.terms_url));
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+
+        // 2x2 Telemetry grid
+        let block_est_ms = if self.live_block_ms > 0.0 {
+            self.live_block_ms
+        } else {
+            self.chunk_size as f32 * 128.0 / 48.0
+        };
+        let latency_ms = if self.live.is_some() {
+            self.live_block_ms
+                + self.controls.overlap_seconds * 1000.0
+                + self.live_buffer_ms
+        } else {
+            block_est_ms + self.controls.overlap_seconds * 1000.0
+        };
+
+        let half_w = ((ui.available_width() - 8.0) * 0.5).max(80.0);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(half_w);
+                studio::subcard_frame(palette).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("Input").size(11.0).color(palette.muted));
+                    ui.label(
+                        RichText::new(studio::format_db(self.live_volume))
+                            .size(13.5)
+                            .strong()
+                            .color(palette.ink),
+                    );
+                    let level = self.live_volume.max(0.0).sqrt().clamp(0.0, 1.0);
+                    let (bar_rect, _) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), 5.0),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter()
+                        .rect_filled(bar_rect, CornerRadius::same(3), palette.line);
+                    let fill_rect = egui::Rect::from_min_size(
+                        bar_rect.min,
+                        Vec2::new(bar_rect.width() * level, bar_rect.height()),
+                    );
+                    ui.painter()
+                        .rect_filled(fill_rect, CornerRadius::same(3), palette.live);
+                });
+            });
+            ui.add_space(8.0);
+            ui.vertical(|ui| {
+                ui.set_width(half_w);
+                studio::subcard_frame(palette).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("Driver").size(11.0).color(palette.muted));
+                    ui.label(
+                        RichText::new(driver_display_name())
+                            .size(13.5)
+                            .strong()
+                            .color(palette.ink),
+                    );
+                    ui.label(
+                        RichText::new(self.backend.name())
+                            .size(11.0)
+                            .color(palette.muted),
+                    );
+                });
+            });
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(half_w);
+                studio::subcard_frame(palette).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("Latency").size(11.0).color(palette.muted));
+                    ui.label(
+                        RichText::new(format!("{latency_ms:.0} ms"))
+                            .size(13.5)
+                            .strong()
+                            .color(palette.ink),
+                    )
+                    .on_hover_text(format!(
+                        "Chunk {:.0} ms + Crossfade {:.0} ms + Cushion {:.0} ms",
+                        block_est_ms,
+                        self.controls.overlap_seconds * 1000.0,
+                        self.live_buffer_ms
+                    ));
+                });
+            });
+            ui.add_space(8.0);
+            ui.vertical(|ui| {
+                ui.set_width(half_w);
+                studio::subcard_frame(palette).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("Processing").size(11.0).color(palette.muted));
+                    let color = if self.live.is_none() {
+                        palette.muted
+                    } else if self.live_processing_ms > block_est_ms {
+                        palette.error
+                    } else if self.live_processing_ms > block_est_ms / 1.2 {
+                        palette.warning
+                    } else {
+                        palette.live
+                    };
+                    ui.label(
+                        RichText::new(format!("{:.0} / {:.0} ms", self.live_processing_ms, block_est_ms))
+                            .size(13.5)
+                            .strong()
+                            .color(color),
+                    );
+                });
+            });
+        });
+
+        ui.add_space(8.0);
+        let spark_slice: Vec<f32> = self.sparkline.iter().copied().collect();
+        studio::paint_sparkline(ui, palette, &spark_slice, block_est_ms);
+    }
+
+    fn render_live_controls_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: &Palette,
+        active_slot: Option<&SlotView>,
+    ) {
+        let model_title = if let Some(slot) = active_slot {
+            slot.name.clone()
+        } else if !self.loaded.is_empty() {
+            self.loaded.clone()
+        } else if self.pass_through {
+            String::from("Pass-through mode")
+        } else {
+            String::from("No model selected")
+        };
+        ui.label(
+            RichText::new(model_title)
+                .size(16.0)
+                .strong()
+                .color(palette.ink),
+        );
+        ui.add_space(6.0);
+
+        // Transport pills
+        ui.horizontal_wrapped(|ui| {
+            let can_start =
+                !self.converting() && self.loading.is_none() && (self.model_ready || self.pass_through);
+            if studio::pill_button(ui, palette, "Start", PillStyle::Primary, can_start).clicked() {
+                self.error = self.start().err().map(|error| format!("{error:#}"));
+            }
+            if studio::pill_button(
+                ui,
+                palette,
+                "Stop",
+                PillStyle::Danger,
+                self.live.is_some(),
+            )
+            .clicked()
+            {
+                self.stop_conversion();
+            }
+            let pt_style = if self.pass_through {
+                PillStyle::Active
+            } else {
+                PillStyle::Secondary
+            };
+            if studio::pill_button(ui, palette, "Pass-through", pt_style, !self.converting())
+                .clicked()
+            {
+                if self.pass_through {
+                    self.pass_through = false;
+                    self.pass_through_dirty = true;
+                } else if self.skip_passthrough_confirm {
+                    self.pass_through = true;
+                    self.pass_through_dirty = true;
+                } else {
+                    self.modal = Some(Modal::PassThroughConfirm);
+                }
+            }
+        });
+        ui.add_space(10.0);
+
+        // VOL: in / out / mon
+        ui.label(RichText::new("VOL").size(11.0).strong().color(palette.muted));
+        let (mut g_in, mut g_out, mut g_mon, monitor_enabled) = self.read_gains();
+        let old_gains = (g_in, g_out, g_mon);
+        labeled_row(ui, "in", |ui| {
+            ui.add(
+                egui::Slider::new(&mut g_in, 0.0..=2.5)
+                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                    .custom_parser(|s| {
+                        s.trim()
+                            .trim_end_matches('%')
+                            .parse::<f64>()
+                            .ok()
+                            .map(|pct| pct / 100.0)
+                    })
+                    .clamping(SliderClamping::Never),
+            );
+        });
+        labeled_row(ui, "out", |ui| {
+            ui.add(
+                egui::Slider::new(&mut g_out, 0.0..=4.0)
+                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                    .custom_parser(|s| {
+                        s.trim()
+                            .trim_end_matches('%')
+                            .parse::<f64>()
+                            .ok()
+                            .map(|pct| pct / 100.0)
+                    })
+                    .clamping(SliderClamping::Never),
+            );
+        });
+        ui.add_enabled_ui(monitor_enabled, |ui| {
+            labeled_row(ui, "mon", |ui| {
+                ui.add(
+                    egui::Slider::new(&mut g_mon, 0.0..=4.0)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                        .custom_parser(|s| {
+                            s.trim()
+                                .trim_end_matches('%')
+                                .parse::<f64>()
+                                .ok()
+                                .map(|pct| pct / 100.0)
+                        })
+                        .clamping(SliderClamping::Never),
+                );
+            });
+        });
+        if (g_in, g_out, g_mon) != old_gains {
+            self.write_gains(g_in, g_out, g_mon);
         }
-        let new = (
-            self.input_index,
-            self.output_index,
-            self.monitor_index,
+
+        ui.add_space(6.0);
+        let old_controls = self.controls;
+        labeled_row(ui, "PITCH", |ui| {
+            ui.add(egui::Slider::new(&mut self.controls.transpose, -50..=50).suffix(" st"));
+        });
+        labeled_row(ui, "FORMANT SHIFT", |ui| {
+            ui.add(
+                egui::Slider::new(&mut self.controls.formant, -5.0..=5.0)
+                    .step_by(0.1)
+                    .clamping(SliderClamping::Never),
+            );
+        });
+        let has_index = active_slot.as_ref().is_some_and(|s| s.has_index)
+            || self
+                .paths
+                .index
+                .as_ref()
+                .is_some_and(|path| path.is_file());
+        ui.add_enabled_ui(has_index, |ui| {
+            labeled_row(ui, "INDEX", |ui| {
+                ui.add(egui::Slider::new(&mut self.controls.index_ratio, 0.0..=1.0).step_by(0.1));
+            });
+        });
+
+        labeled_row(ui, "SPEAKER", |ui| {
+            if let Some(slot) = active_slot
+                && !slot.speakers.is_empty()
+            {
+                let selected_label = slot
+                    .speakers
+                    .iter()
+                    .find(|(id, _)| *id == self.controls.speaker)
+                    .map_or_else(
+                        || format!("Speaker {}", self.controls.speaker),
+                        |(id, label)| format!("{id}: {label}"),
+                    );
+                ComboBox::from_id_salt("live-speaker")
+                    .selected_text(selected_label)
+                    .show_ui(ui, |ui| {
+                        for (id, label) in &slot.speakers {
+                            ui.selectable_value(
+                                &mut self.controls.speaker,
+                                *id,
+                                format!("{id}: {label}"),
+                            );
+                        }
+                    });
+            } else {
+                ui.add(
+                    egui::DragValue::new(&mut self.controls.speaker)
+                        .range(0..=65_535)
+                        .prefix("ID "),
+                );
+            }
+        });
+
+        if self.controls != old_controls {
+            self.controls_dirty = true;
+        }
+
+        ui.add_space(10.0);
+        let can_save_defaults = active_slot.as_ref().is_some_and(|slot| slot.stored);
+        if studio::pill_button(
+            ui,
+            palette,
+            "Save setting",
+            PillStyle::Secondary,
+            can_save_defaults && self.loading.is_none(),
+        )
+        .clicked()
+        {
+            self.flush_pending(true);
+            self.model_task("Saving slot defaults...", "Slot defaults saved", |engine| {
+                engine.lock().unwrap().save_defaults()
+            });
+        }
+    }
+
+    fn read_gains(&self) -> (f32, f32, f32, bool) {
+        #[cfg(windows)]
+        if portaudio_configured() {
+            return (
+                self.portaudio_audio.input_gain,
+                self.portaudio_audio.output_gain,
+                self.portaudio_audio.monitor_gain,
+                self.portaudio_audio.monitor_id >= 0,
+            );
+        }
+        (
             self.input_gain,
             self.gain,
             self.monitor_gain,
-        );
-        self.audio_preferences_dirty |= old != new;
+            self.monitor_index.is_some(),
+        )
+    }
+
+    fn write_gains(&mut self, input: f32, output: f32, monitor: f32) {
+        let input = input.clamp(0.0, 10.0);
+        let output = output.clamp(0.0, 10.0);
+        let monitor = monitor.clamp(0.0, 10.0);
+        #[cfg(windows)]
+        if portaudio_configured() {
+            self.portaudio_audio.input_gain = input;
+            self.portaudio_audio.output_gain = output;
+            self.portaudio_audio.monitor_gain = monitor;
+            self.portaudio_dirty = true;
+            return;
+        }
+        self.input_gain = input;
+        self.gain = output;
+        self.monitor_gain = monitor;
+        self.audio_preferences_dirty = true;
+    }
+
+    fn render_devices_card(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        studio::card_frame(palette, false).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Devices & recording")
+                        .size(16.0)
+                        .strong()
+                        .color(palette.ink),
+                );
+                studio::badge(ui, palette, driver_display_name(), palette.muted);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if studio::pill_button(
+                        ui,
+                        palette,
+                        "Reload",
+                        PillStyle::Secondary,
+                        !self.converting(),
+                    )
+                    .clicked()
+                    {
+                        self.refresh_devices();
+                    }
+                });
+            });
+            ui.add_space(10.0);
+
+            let mut use_cpal = true;
+            #[cfg(windows)]
+            if crate::portaudio::configured() {
+                use_cpal = false;
+                self.render_portaudio_controls(ui);
+            }
+            if use_cpal {
+                let old = (self.input_index, self.output_index, self.monitor_index);
+                ui.add_enabled_ui(!self.converting(), |ui| {
+                    labeled_row(ui, "Input", |ui| {
+                        device_picker(
+                            ui,
+                            "cpal-input",
+                            "System default",
+                            &self.input,
+                            &mut self.input_index,
+                        );
+                    });
+                    labeled_row(ui, "Output", |ui| {
+                        device_picker(
+                            ui,
+                            "cpal-output",
+                            "System default",
+                            &self.output,
+                            &mut self.output_index,
+                        );
+                    });
+                    labeled_row(ui, "Monitor", |ui| {
+                        device_picker(ui, "cpal-monitor", "Off", &self.output, &mut self.monitor_index);
+                    });
+                });
+                if (self.input_index, self.output_index, self.monitor_index) != old {
+                    self.audio_preferences_dirty = true;
+                }
+            }
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("ServerIO Analyzer")
+                    .size(13.5)
+                    .strong()
+                    .color(palette.ink),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("SIO rec.").size(12.5).color(palette.muted));
+                if studio::pill_button(
+                    ui,
+                    palette,
+                    "start",
+                    if self.recording {
+                        PillStyle::Active
+                    } else {
+                        PillStyle::Secondary
+                    },
+                    !self.recording,
+                )
+                .clicked()
+                {
+                    self.recording = true;
+                    self.recording_dirty = true;
+                }
+                if studio::pill_button(
+                    ui,
+                    palette,
+                    "stop",
+                    PillStyle::Secondary,
+                    self.recording,
+                )
+                .clicked()
+                {
+                    self.recording = false;
+                    self.recording_dirty = true;
+                }
+                studio::badge(
+                    ui,
+                    palette,
+                    if self.recording {
+                        "Recording -> tmp/in.wav & tmp/out.wav"
+                    } else {
+                        "Idle (tmp/in.wav & tmp/out.wav)"
+                    },
+                    if self.recording {
+                        palette.live
+                    } else {
+                        palette.muted
+                    },
+                );
+            });
+        });
     }
 
     #[cfg(windows)]
-    fn portaudio_devices(&mut self, ui: &mut egui::Ui) {
-        let settings = &mut self.portaudio_audio;
+    fn render_portaudio_controls(&mut self, ui: &mut egui::Ui) {
+        let converting = self.converting();
         let mut changed = false;
-        ui.add_enabled_ui(self.live.is_none() && !self.server_local, |ui| {
-            if native_device_picker(
-                ui,
-                "Microphone",
-                "System default",
-                &settings.input_devices,
-                &mut settings.input_id,
-            ) {
-                settings.input_name =
-                    native_device_name(&settings.input_devices, settings.input_id);
-                changed = true;
+        let settings = &mut self.portaudio_audio;
+        let mut host_apis = BTreeSet::new();
+        for device in settings
+            .input_devices
+            .iter()
+            .chain(&settings.output_devices)
+        {
+            if let Some(host) = device["hostAPI"].as_str().filter(|s| !s.is_empty()) {
+                host_apis.insert(host.to_owned());
             }
-            if native_device_picker(
-                ui,
-                "Output",
-                "System default",
-                &settings.output_devices,
-                &mut settings.output_id,
-            ) {
-                settings.output_name =
-                    native_device_name(&settings.output_devices, settings.output_id);
-                changed = true;
+        }
+        if self.host_api_filter != "ALL" && !host_apis.contains(&self.host_api_filter) {
+            self.host_api_filter = "ALL".into();
+        }
+        let host_filter = self.host_api_filter.clone();
+
+        ui.add_enabled_ui(!converting, |ui| {
+            labeled_row(ui, "Host API", |ui| {
+                ComboBox::from_id_salt("pa-host-api")
+                    .selected_text(&self.host_api_filter)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.host_api_filter, "ALL".into(), "ALL");
+                        for api in &host_apis {
+                            ui.selectable_value(&mut self.host_api_filter, api.clone(), api);
+                        }
+                    });
+            });
+
+            labeled_row(ui, "Input", |ui| {
+                if native_device_picker(
+                    ui,
+                    "pa-input",
+                    "System default",
+                    &settings.input_devices,
+                    &mut settings.input_id,
+                    &host_filter,
+                ) {
+                    settings.input_name =
+                        native_device_name(&settings.input_devices, settings.input_id);
+                    changed = true;
+                }
+            });
+            labeled_row(ui, "Output", |ui| {
+                if native_device_picker(
+                    ui,
+                    "pa-output",
+                    "System default",
+                    &settings.output_devices,
+                    &mut settings.output_id,
+                    &host_filter,
+                ) {
+                    settings.output_name =
+                        native_device_name(&settings.output_devices, settings.output_id);
+                    changed = true;
+                }
+            });
+            labeled_row(ui, "Monitor", |ui| {
+                if native_device_picker(
+                    ui,
+                    "pa-monitor",
+                    "None",
+                    &settings.output_devices,
+                    &mut settings.monitor_id,
+                    &host_filter,
+                ) {
+                    settings.monitor_name =
+                        native_device_name(&settings.output_devices, settings.monitor_id);
+                    changed = true;
+                }
+            });
+
+            let in_asio = is_asio_device(&settings.input_devices, settings.input_id);
+            let out_asio = is_asio_device(&settings.output_devices, settings.output_id);
+            if in_asio || out_asio {
+                labeled_row(ui, "ASIO Ch.", |ui| {
+                    ui.horizontal(|ui| {
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut settings.asio_input)
+                                    .range(-1..=255)
+                                    .prefix("In ")
+                                    .custom_formatter(|v, _| {
+                                        if v < 0.0 {
+                                            "Default".into()
+                                        } else {
+                                            format!("{}", v as i32)
+                                        }
+                                    }),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut settings.asio_output)
+                                    .range(-1..=255)
+                                    .prefix("Out ")
+                                    .custom_formatter(|v, _| {
+                                        if v < 0.0 {
+                                            "Default".into()
+                                        } else {
+                                            format!("{}", v as i32)
+                                        }
+                                    }),
+                            )
+                            .changed();
+                    });
+                });
             }
-            if native_device_picker(
-                ui,
-                "Monitor",
-                "Off",
-                &settings.output_devices,
-                &mut settings.monitor_id,
-            ) {
-                settings.monitor_name =
-                    native_device_name(&settings.output_devices, settings.monitor_id);
-                changed = true;
-            }
-            if ui.button("Refresh devices").clicked() {
-                settings.input_devices = audio::list_devices(true);
-                settings.output_devices = audio::list_devices(false);
-                resolve_portaudio_devices(settings);
-                changed = true;
-            }
-            ui.collapsing("Audio driver settings", |ui| {
-                let old_rate = settings.rate;
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut settings.rate)
-                            .range(8_000..=192_000)
-                            .suffix(" Hz"),
-                    )
-                    .changed()
-                {
+
+            labeled_row(ui, "S.R.", |ui| {
+                let before = settings.rate;
+                ComboBox::from_id_salt("pa-sample-rate")
+                    .selected_text(format!("{} Hz", settings.rate))
+                    .show_ui(ui, |ui| {
+                        if !SAMPLE_RATES.contains(&settings.rate) {
+                            let custom = settings.rate;
+                            ui.selectable_value(
+                                &mut settings.rate,
+                                custom,
+                                format!("{custom} Hz"),
+                            );
+                        }
+                        for &sr in SAMPLE_RATES {
+                            ui.selectable_value(&mut settings.rate, sr, format!("{sr} Hz"));
+                        }
+                    });
+                if settings.rate != before {
                     settings.input_rate = settings.rate;
                     settings.output_rate = settings.rate;
-                    if settings.monitor_rate == old_rate {
+                    if settings.monitor_rate == before {
                         settings.monitor_rate = settings.rate;
                     }
                     changed = true;
                 }
-                changed |= ui
-                    .checkbox(&mut settings.exclusive, "WASAPI exclusive mode")
-                    .changed();
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut settings.asio_input)
-                            .range(-1..=255)
-                            .prefix("ASIO input channel ")
-                            .custom_formatter(|v, _| {
-                                if v < 0.0 {
-                                    "Default".into()
-                                } else {
-                                    format!("{}", v as i32)
-                                }
-                            }),
-                    )
-                    .changed();
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut settings.asio_output)
-                            .range(-1..=255)
-                            .prefix("ASIO output channel ")
-                            .custom_formatter(|v, _| {
-                                if v < 0.0 {
-                                    "Default".into()
-                                } else {
-                                    format!("{}", v as i32)
-                                }
-                            }),
-                    )
-                    .changed();
+            });
+
+            changed |= ui
+                .checkbox(&mut settings.exclusive, "WASAPI exclusive")
+                .changed();
+        });
+        self.portaudio_dirty |= changed;
+    }
+
+    fn render_quality_card(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        studio::card_frame(palette, false).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("Conversion quality")
+                    .size(16.0)
+                    .strong()
+                    .color(palette.ink),
+            );
+            ui.add_space(10.0);
+
+            let idle = self.model_idle();
+            let startup_pitch = crate::engine::startup_pitch_name();
+
+            ui.add_enabled_ui(idle, |ui| {
+                labeled_row(ui, "F0 Det.", |ui| {
+                    let selected_label = match self.pitch_detector.as_deref() {
+                        Some(detector) => pitch_label(detector).to_owned(),
+                        None => {
+                            let default_pitch = ModelPaths::default().pitch;
+                            if self.paths.pitch == default_pitch {
+                                format!("Default ({})", pitch_label(startup_pitch))
+                            } else {
+                                String::from("Custom file")
+                            }
+                        }
+                    };
+                    let mut selection = self.pitch_detector.clone();
+                    ComboBox::from_id_salt("f0-detector")
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut selection,
+                                None,
+                                format!("Default ({})", pitch_label(startup_pitch)),
+                            );
+                            for &(value, label) in PITCH_DETECTORS {
+                                ui.selectable_value(&mut selection, Some(value.to_owned()), label);
+                            }
+                        });
+                    if selection != self.pitch_detector {
+                        self.pitch_detector = selection.clone();
+                        self.model_task(
+                            "Updating pitch detector...",
+                            "Pitch detector updated",
+                            move |engine| {
+                                crate::management::update_inference(
+                                    engine,
+                                    crate::management::InferenceSetting::PitchDetector(selection),
+                                )
+                            },
+                        );
+                    }
+                });
+            });
+
+            let old_sens = self.controls.silence_db;
+            labeled_row(ui, "In. Sens.", |ui| {
+                ui.add(
+                    egui::Slider::new(&mut self.controls.silence_db, -90.0..=-60.0)
+                        .step_by(1.0)
+                        .suffix(" dB")
+                        .clamping(SliderClamping::Never),
+                );
+            });
+            if self.controls.silence_db != old_sens {
+                self.controls_dirty = true;
+            }
+
+            ui.add_enabled_ui(!self.converting(), |ui| {
+                let old_chunk = self.chunk_size;
+                labeled_row(ui, "CHUNK", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Slider::new(&mut self.chunk_size, 1..=1024));
+                        ui.label(
+                            RichText::new(format!("{:.1} ms", self.chunk_size as f32 * 128.0 / 48.0))
+                                .size(12.0)
+                                .color(palette.muted),
+                        );
+                    });
+                });
+                if self.chunk_size != old_chunk {
+                    self.controls_dirty = true;
+                }
+
+                let old_extra = self.controls.context_seconds;
+                labeled_row(ui, "EXTRA", |ui| {
+                    ui.add(
+                        egui::Slider::new(&mut self.controls.context_seconds, 0.1..=5.0)
+                            .step_by(0.1)
+                            .suffix(" s")
+                            .clamping(SliderClamping::Never),
+                    );
+                });
+                if self.controls.context_seconds != old_extra {
+                    self.controls_dirty = true;
+                }
+            });
+
+            ui.add_enabled_ui(idle, |ui| {
+                labeled_row(ui, "GPU", |ui| {
+                    let candidates = self.backend_candidates();
+                    let mut next_backend = self.backend;
+                    let selected_label = self.backend_label(self.backend);
+                    ComboBox::from_id_salt("gpu-backend")
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            for backend in candidates {
+                                let label = self.backend_label(backend);
+                                ui.selectable_value(&mut next_backend, backend, label);
+                            }
+                        });
+                    if next_backend != self.backend {
+                        self.backend = next_backend;
+                        self.model_task(
+                            "Switching backend...",
+                            "Inference backend updated",
+                            move |engine| {
+                                crate::management::update_inference(
+                                    engine,
+                                    crate::management::InferenceSetting::Backend(next_backend),
+                                )
+                            },
+                        );
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(8.0);
+
+            ui.horizontal_wrapped(|ui| {
+                if studio::pill_button(ui, palette, "Merge Lab", PillStyle::Secondary, idle).clicked()
+                {
+                    self.modal = Some(Modal::MergeLab);
+                }
+                if studio::pill_button(
+                    ui,
+                    palette,
+                    "Advanced settings",
+                    PillStyle::Secondary,
+                    true,
+                )
+                .clicked()
+                {
+                    self.modal = Some(Modal::AdvancedSettings);
+                }
+                if studio::pill_button(ui, palette, "Server Info", PillStyle::Secondary, true)
+                    .clicked()
+                {
+                    if let Ok(state) = self.engine.try_lock() {
+                        self.server_info_cache =
+                            serde_json::to_string_pretty(&state.info()).unwrap_or_default();
+                    }
+                    self.modal = Some(Modal::ServerInfo);
+                }
+                if studio::pill_button(ui, palette, "Quick load", PillStyle::Secondary, idle)
+                    .clicked()
+                {
+                    self.quick_paths = self.paths.clone();
+                    self.modal = Some(Modal::QuickLoad);
+                }
             });
         });
-        changed |= ui
-            .add(egui::Slider::new(&mut settings.input_gain, 0.0..=2.0).text("Input gain"))
-            .changed();
-        changed |= ui
-            .add(egui::Slider::new(&mut settings.output_gain, 0.0..=2.0).text("Output gain"))
-            .changed();
-        if settings.monitor_id >= 0 {
-            changed |= ui
-                .add(egui::Slider::new(&mut settings.monitor_gain, 0.0..=2.0).text("Monitor gain"))
-                .changed();
+    }
+
+    fn backend_candidates(&self) -> Vec<Backend> {
+        let mut list = vec![Backend::Cpu];
+        let gpu_id = self
+            .library
+            .gpus
+            .iter()
+            .find(|(id, _, _)| *id >= 0)
+            .map_or(0, |(id, _, _)| *id);
+        let push_unique = |list: &mut Vec<Backend>, item: Backend| {
+            if !list.contains(&item) {
+                list.push(item);
+            }
+        };
+        push_unique(&mut list, Backend::Cuda(gpu_id));
+        if cfg!(windows) {
+            push_unique(&mut list, Backend::DirectMl(gpu_id));
         }
-        self.portaudio_dirty |= changed;
+        if cfg!(target_os = "linux") {
+            push_unique(&mut list, Backend::Rocm(gpu_id));
+        }
+        if cfg!(target_os = "macos") {
+            push_unique(&mut list, Backend::CoreMl);
+        }
+        push_unique(&mut list, self.backend);
+        list
+    }
+
+    fn backend_label(&self, backend: Backend) -> String {
+        match backend {
+            Backend::Cpu => "CPU (-1)".into(),
+            Backend::CoreMl => "CoreML".into(),
+            Backend::Cuda(id) | Backend::DirectMl(id) | Backend::Rocm(id) => {
+                if let Some((_, name, _)) = self.library.gpus.iter().find(|(gid, _, _)| *gid == id)
+                {
+                    format!("{} ({}: {})", backend.name(), id, name)
+                } else {
+                    format!("{} ({})", backend.name(), id)
+                }
+            }
+        }
+    }
+
+    fn render_modal(&mut self, ctx: &egui::Context, palette: &Palette) {
+        let Some(current_modal) = self.modal.clone() else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.modal = None;
+            return;
+        }
+
+        // Dimmed backdrop covering the window
+        egui::Area::new(Id::new("modal-backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(egui::pos2(0.0, 0.0))
+            .show(ctx, |ui| {
+                let screen = ctx.input(|i| i.content_rect());
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(rect, CornerRadius::ZERO, palette.backdrop);
+                if resp.clicked() {
+                    self.modal = None;
+                }
+            });
+
+        let (title, max_w) = match &current_modal {
+            Modal::ManageModels(ManageScreen::List) => ("Manage models", 740.0),
+            Modal::ManageModels(ManageScreen::Upload(id)) => {
+                let _ = id;
+                ("Upload model files", 560.0)
+            }
+            Modal::ManageModels(ManageScreen::DownloadSample(_)) => ("Download sample model", 640.0),
+            Modal::ManageModels(ManageScreen::Edit(_)) => ("Edit model slot", 560.0),
+            Modal::MergeLab => ("Merge Lab", 580.0),
+            Modal::AdvancedSettings => ("Advanced settings", 540.0),
+            Modal::ServerInfo => ("Server information", 620.0),
+            Modal::PassThroughConfirm => ("Enable pass-through?", 440.0),
+            Modal::QuickLoad => ("Quick load model files", 560.0),
+            Modal::ResetConfirm => ("Reset all settings?", 440.0),
+        };
+
+        let mut open = true;
+        egui::Window::new(title)
+            .id(Id::new("studio-active-modal"))
+            .order(egui::Order::Middle)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(max_w)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.paper)
+                    .stroke(Stroke::new(1.0, palette.line))
+                    .corner_radius(CornerRadius::same(16))
+                    .inner_margin(egui::Margin::same(18)),
+            )
+            .show(ctx, |ui| {
+                ui.set_max_width(max_w);
+                match current_modal {
+                    Modal::ManageModels(screen) => {
+                        self.render_manage_modal(ui, ctx, palette, screen)
+                    }
+                    Modal::MergeLab => self.render_merge_lab_modal(ui, palette),
+                    Modal::AdvancedSettings => self.render_advanced_modal(ui, palette),
+                    Modal::ServerInfo => self.render_server_info_modal(ui, ctx, palette),
+                    Modal::PassThroughConfirm => self.render_passthrough_confirm_modal(ui, palette),
+                    Modal::QuickLoad => self.render_quick_load_modal(ui, palette),
+                    Modal::ResetConfirm => self.render_reset_confirm_modal(ui, palette),
+                }
+            });
+
+        if !open {
+            self.modal = None;
+        }
+    }
+
+    fn render_manage_modal(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: &Palette,
+        screen: ManageScreen,
+    ) {
+        let idle = self.model_idle();
+        match screen {
+            ManageScreen::List => {
+                ui.horizontal(|ui| {
+                    if studio::pill_button(
+                        ui,
+                        palette,
+                        "Occupied only",
+                        if !self.manage_show_empty {
+                            PillStyle::Active
+                        } else {
+                            PillStyle::Secondary
+                        },
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.manage_show_empty = false;
+                    }
+                    if studio::pill_button(
+                        ui,
+                        palette,
+                        "All 500 slots",
+                        if self.manage_show_empty {
+                            PillStyle::Active
+                        } else {
+                            PillStyle::Secondary
+                        },
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.manage_show_empty = true;
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.manage_search)
+                            .hint_text("Filter by #slot or name...")
+                            .desired_width(220.0),
+                    );
+                });
+                ui.add_space(8.0);
+
+                let needle = self.manage_search.trim().to_ascii_lowercase();
+                let visible_ids: Vec<u32> = if self.manage_show_empty {
+                    (0..crate::slots::SLOT_COUNT)
+                        .filter(|&id| {
+                            if needle.is_empty() {
+                                return true;
+                            }
+                            id.to_string().contains(&needle)
+                                || self
+                                    .library
+                                    .slot(id)
+                                    .is_some_and(|s| s.name.to_ascii_lowercase().contains(&needle))
+                        })
+                        .collect()
+                } else {
+                    self.library
+                        .slots
+                        .iter()
+                        .filter(|s| {
+                            needle.is_empty()
+                                || s.id.to_string().contains(&needle)
+                                || s.name.to_ascii_lowercase().contains(&needle)
+                        })
+                        .map(|s| s.id)
+                        .collect()
+                };
+
+                if visible_ids.is_empty() {
+                    ui.label(
+                        RichText::new("No matching slots. Switch to \"All 500 slots\" to install into a slot.")
+                            .color(palette.muted),
+                    );
+                    return;
+                }
+
+                egui::ScrollArea::vertical()
+                    .id_salt("manage-slots-list")
+                    .max_height(420.0)
+                    .show_rows(ui, 72.0, visible_ids.len(), |ui, range| {
+                        for idx in range {
+                            let id = visible_ids[idx];
+                            let slot = self.library.slot(id).cloned();
+                            studio::subcard_frame(palette).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.set_min_height(52.0);
+                                if let Some(slot) = slot {
+                                    self.render_occupied_manage_row(ui, ctx, palette, &slot, idle);
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("#{id}  Empty slot"))
+                                                .strong()
+                                                .color(palette.muted),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if studio::pill_button(
+                                                    ui,
+                                                    palette,
+                                                    "DL sample",
+                                                    PillStyle::Secondary,
+                                                    idle,
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.modal = Some(Modal::ManageModels(
+                                                        ManageScreen::DownloadSample(id),
+                                                    ));
+                                                }
+                                                if studio::pill_button(
+                                                    ui,
+                                                    palette,
+                                                    "Upload",
+                                                    PillStyle::Primary,
+                                                    idle,
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.upload_voice.clear();
+                                                    self.upload_index = None;
+                                                    self.modal = Some(Modal::ManageModels(
+                                                        ManageScreen::Upload(id),
+                                                    ));
+                                                }
+                                            },
+                                        );
+                                    });
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+                    });
+            }
+            ManageScreen::Upload(slot_id) => {
+                ui.label(
+                    RichText::new(format!("Target slot: #{slot_id}"))
+                        .strong()
+                        .color(palette.ink),
+                );
+                ui.add_space(6.0);
+                file_picker_row(
+                    ui,
+                    "Voice model",
+                    &mut self.upload_voice,
+                    "RVC model",
+                    &["pth", "safetensors", "onnx"],
+                );
+                ui.horizontal(|ui| {
+                    let mut idx_path = self.upload_index.clone().unwrap_or_default();
+                    if file_picker_row(ui, "FAISS index", &mut idx_path, "FAISS index", &["index"]) {
+                        self.upload_index = Some(idx_path);
+                    }
+                    if self.upload_index.is_some() && ui.small_button("Clear").clicked() {
+                        self.upload_index = None;
+                    }
+                });
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if studio::pill_button(ui, palette, "Back", PillStyle::Secondary, true)
+                        .clicked()
+                    {
+                        self.modal = Some(Modal::ManageModels(ManageScreen::List));
+                    }
+                    let ready = idle && self.upload_voice.is_file();
+                    if studio::pill_button(
+                        ui,
+                        palette,
+                        &format!("Install to #{slot_id}"),
+                        PillStyle::Primary,
+                        ready,
+                    )
+                    .clicked()
+                    {
+                        let mut paths = self.paths.clone();
+                        paths.voice = self.upload_voice.clone();
+                        paths.index = self.upload_index.clone().filter(|p| p.is_file());
+                        let backend = self.backend;
+                        self.model_task(
+                            "Installing model...",
+                            "Model installed",
+                            move |engine| {
+                                crate::management::install_local(engine, slot_id, &paths, backend)
+                            },
+                        );
+                        self.modal = Some(Modal::ManageModels(ManageScreen::List));
+                    }
+                });
+            }
+            ManageScreen::DownloadSample(slot_id) => {
+                ui.horizontal(|ui| {
+                    if studio::pill_button(ui, palette, "Back", PillStyle::Secondary, true)
+                        .clicked()
+                    {
+                        self.modal = Some(Modal::ManageModels(ManageScreen::List));
+                    }
+                    ui.label(
+                        RichText::new(format!("Install into slot #{slot_id}"))
+                            .strong()
+                            .color(palette.ink),
+                    );
+                    ui.checkbox(&mut self.sample_index, "Include FAISS index");
+                });
+                ui.add_space(6.0);
+
+                if self.library.samples.is_empty() {
+                    ui.label(
+                        RichText::new("Sample catalog has not loaded or is unavailable offline.")
+                            .color(palette.muted),
+                    );
+                    return;
+                }
+
+                let mut langs = BTreeSet::new();
+                for s in &self.library.samples {
+                    if !s.lang.is_empty() {
+                        langs.insert(s.lang.clone());
+                    }
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Lang:").size(12.5).color(palette.muted));
+                    if studio::pill_button(
+                        ui,
+                        palette,
+                        "All",
+                        if self.sample_lang_filter == "All" {
+                            PillStyle::Active
+                        } else {
+                            PillStyle::Secondary
+                        },
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.sample_lang_filter = "All".into();
+                    }
+                    for lang in &langs {
+                        if studio::pill_button(
+                            ui,
+                            palette,
+                            lang,
+                            if &self.sample_lang_filter == lang {
+                                PillStyle::Active
+                            } else {
+                                PillStyle::Secondary
+                            },
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.sample_lang_filter = lang.clone();
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+
+                let samples: Vec<_> = self
+                    .library
+                    .samples
+                    .iter()
+                    .filter(|s| {
+                        self.sample_lang_filter == "All" || s.lang == self.sample_lang_filter
+                    })
+                    .cloned()
+                    .collect();
+                let mut install_sample_id: Option<String> = None;
+
+                egui::ScrollArea::vertical()
+                    .id_salt("sample-catalog-list")
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        for sample in &samples {
+                            studio::subcard_frame(palette).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(&sample.name)
+                                                    .strong()
+                                                    .color(palette.ink),
+                                            );
+                                            if !sample.lang.is_empty() {
+                                                studio::badge(ui, palette, &sample.lang, palette.muted);
+                                            }
+                                            studio::badge(
+                                                ui,
+                                                palette,
+                                                &sample.model_type,
+                                                palette.muted,
+                                            );
+                                            if !sample.f0 {
+                                                studio::badge(ui, palette, "No F0", palette.muted);
+                                            }
+                                        });
+                                        if is_safe_http_url(&sample.terms_url)
+                                            && ui
+                                                .link(
+                                                    RichText::new("terms of use")
+                                                        .size(11.5)
+                                                        .color(palette.accent),
+                                                )
+                                                .clicked()
+                                        {
+                                            ui.ctx()
+                                                .open_url(egui::OpenUrl::new_tab(&sample.terms_url));
+                                        }
+                                    });
+                                    ui.with_layout(
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if studio::pill_button(
+                                                ui,
+                                                palette,
+                                                "Download",
+                                                PillStyle::Primary,
+                                                idle,
+                                            )
+                                            .clicked()
+                                            {
+                                                install_sample_id = Some(sample.id.clone());
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                            ui.add_space(4.0);
+                        }
+                    });
+
+                if let Some(sample_id) = install_sample_id {
+                    let use_index = self.sample_index;
+                    let backend = self.backend;
+                    self.model_task(
+                        "Downloading and installing sample...",
+                        "Sample installed",
+                        move |engine| {
+                            crate::management::install_sample(
+                                engine, slot_id, &sample_id, use_index, backend,
+                            )
+                        },
+                    );
+                    self.modal = Some(Modal::ManageModels(ManageScreen::List));
+                }
+            }
+            ManageScreen::Edit(slot_id) => {
+                if self.edit_draft.slot_id != Some(slot_id)
+                    && let Some(slot) = self.library.slot(slot_id).cloned()
+                {
+                    self.open_edit_modal(&slot);
+                }
+                labeled_row(ui, "Name", |ui| {
+                    ui.text_edit_singleline(&mut self.edit_draft.name);
+                });
+                labeled_row(ui, "Credit", |ui| {
+                    ui.text_edit_singleline(&mut self.edit_draft.credit);
+                });
+                labeled_row(ui, "Terms URL", |ui| {
+                    ui.text_edit_singleline(&mut self.edit_draft.terms_url);
+                });
+                labeled_row(ui, "Description", |ui| {
+                    ui.text_edit_multiline(&mut self.edit_draft.description);
+                });
+                labeled_row(ui, "Speakers JSON", |ui| {
+                    ui.text_edit_singleline(&mut self.edit_draft.speakers_json);
+                });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if studio::pill_button(ui, palette, "Back", PillStyle::Secondary, true)
+                        .clicked()
+                    {
+                        self.modal = Some(Modal::ManageModels(ManageScreen::List));
+                    }
+                    if studio::pill_button(
+                        ui,
+                        palette,
+                        "Change icon...",
+                        PillStyle::Secondary,
+                        idle,
+                    )
+                    .clicked()
+                    {
+                        self.pick_and_install_icon(slot_id);
+                    }
+                    if studio::pill_button(ui, palette, "Save", PillStyle::Primary, idle).clicked()
+                    {
+                        let name = self.edit_draft.name.clone();
+                        let description = self.edit_draft.description.clone();
+                        let credit = self.edit_draft.credit.clone();
+                        let terms_url = self.edit_draft.terms_url.clone();
+                        let speakers_text = self.edit_draft.speakers_json.clone();
+                        self.model_task(
+                            "Saving slot information...",
+                            "Slot information saved",
+                            move |engine| {
+                                let speakers: serde_json::Value =
+                                    serde_json::from_str(&speakers_text)?;
+                                anyhow::ensure!(
+                                    speakers.is_object(),
+                                    "Speakers must be a JSON object"
+                                );
+                                let mut state = engine.lock().unwrap();
+                                let slot = state
+                                    .slots
+                                    .get_mut(&slot_id)
+                                    .ok_or_else(|| anyhow::anyhow!("Slot is empty"))?;
+                                slot.update_info([
+                                    ("name", serde_json::json!(name)),
+                                    ("description", serde_json::json!(description)),
+                                    ("credit", serde_json::json!(credit)),
+                                    ("termsOfUseUrl", serde_json::json!(terms_url)),
+                                    ("speakers", speakers),
+                                ])
+                            },
+                        );
+                        self.modal = Some(Modal::ManageModels(ManageScreen::List));
+                    }
+                });
+            }
+        }
+    }
+
+    fn render_occupied_manage_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: &Palette,
+        slot: &SlotView,
+        idle: bool,
+    ) {
+        let is_active = self.library.active == Some(slot.id);
+        ui.horizontal(|ui| {
+            let (icon_rect, icon_resp) = ui.allocate_exact_size(
+                Vec2::splat(52.0),
+                if idle && slot.stored {
+                    egui::Sense::click()
+                } else {
+                    egui::Sense::hover()
+                },
+            );
+            let tex = slot
+                .icon_path
+                .as_deref()
+                .and_then(|p| self.portraits.get_or_load(ctx, p));
+            studio::paint_portrait(
+                ui.painter(),
+                icon_rect,
+                tex.as_ref(),
+                palette,
+                is_active,
+                8,
+            );
+            let clicked_icon = icon_resp.clicked();
+            icon_resp.on_hover_text("Click to set slot portrait icon (.png / .jpg)");
+            if clicked_icon && idle && slot.stored {
+                if let Some(old_path) = &slot.icon_path {
+                    self.portraits.invalidate(old_path);
+                }
+                self.pick_and_install_icon(slot.id);
+            }
+
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("#{}  {}", slot.id, slot.name))
+                            .strong()
+                            .color(palette.ink),
+                    );
+                    if is_active {
+                        studio::badge(ui, palette, "Selected", palette.live);
+                    }
+                    if slot.is_onnx || slot.has_exported_onnx {
+                        studio::badge(ui, palette, "ONNX", palette.accent);
+                    }
+                    if slot.has_index {
+                        studio::badge(ui, palette, "Index", palette.muted);
+                    }
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {} · {} Hz · {} ({})",
+                        slot.model_type,
+                        slot.version,
+                        slot.sampling_rate,
+                        slot.embedder,
+                        slot.emb_channels
+                    ))
+                    .size(11.5)
+                    .color(palette.muted),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if is_active {
+                        if studio::pill_button(ui, palette, "Unload", PillStyle::Secondary, idle)
+                            .clicked()
+                        {
+                            self.model_task(
+                                "Unloading model...",
+                                "Model unloaded",
+                                |engine| crate::management::select_model(engine, -1, true),
+                            );
+                        }
+                    } else if studio::pill_button(ui, palette, "Select", PillStyle::Primary, idle)
+                        .clicked()
+                    {
+                        let slot_id = slot.id;
+                        let backend = self.backend;
+                        self.model_task("Selecting model...", "Model selected", move |engine| {
+                            crate::management::select_model_with_backend(
+                                engine,
+                                i64::from(slot_id),
+                                Some(backend),
+                                true,
+                            )
+                        });
+                    }
+                    if slot.stored
+                        && !slot.is_onnx
+                        && studio::pill_button(
+                            ui,
+                            palette,
+                            "Export ONNX",
+                            PillStyle::Secondary,
+                            idle,
+                        )
+                        .clicked()
+                    {
+                        let slot_id = slot.id;
+                        self.model_task(
+                            "Exporting slot to ONNX...",
+                            "ONNX exported",
+                            move |engine| crate::management::export_slot_onnx(engine, slot_id),
+                        );
+                    }
+                    if slot.stored
+                        && studio::pill_button(ui, palette, "Edit", PillStyle::Secondary, idle)
+                            .clicked()
+                    {
+                        self.open_edit_modal(slot);
+                    }
+                    if studio::pill_button(ui, palette, "Upload", PillStyle::Secondary, idle)
+                        .clicked()
+                    {
+                        self.upload_voice.clear();
+                        self.upload_index = None;
+                        self.modal = Some(Modal::ManageModels(ManageScreen::Upload(slot.id)));
+                    }
+                    if studio::pill_button(ui, palette, "DL sample", PillStyle::Secondary, idle)
+                        .clicked()
+                    {
+                        self.modal =
+                            Some(Modal::ManageModels(ManageScreen::DownloadSample(slot.id)));
+                    }
+                });
+            });
+        });
+    }
+
+    fn pick_and_install_icon(&mut self, slot_id: u32) {
+        if let Some(file) = rfd::FileDialog::new()
+            .add_filter("Images", &["png", "jpg", "jpeg", "gif"])
+            .pick_file()
+        {
+            self.model_task("Updating slot icon...", "Slot icon updated", move |engine| {
+                crate::management::install_icon_local(engine, slot_id, &file)
+            });
+        }
+    }
+
+    fn render_merge_lab_modal(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        let idle = self.model_idle();
+        let all_pth: Vec<_> = self
+            .library
+            .slots
+            .iter()
+            .filter(|slot| slot.stored && !slot.is_onnx)
+            .cloned()
+            .collect();
+
+        if all_pth.is_empty() {
+            ui.label(
+                RichText::new("No stored PyTorch (.pth / .safetensors) slots are available to merge.")
+                    .color(palette.muted),
+            );
+            return;
+        }
+
+        let reference = self
+            .merge_rows
+            .first()
+            .and_then(|(id, _)| id.and_then(|id| all_pth.iter().find(|s| s.id == id)))
+            .cloned();
+        let compatible: Vec<_> = if let Some(ref base) = reference {
+            all_pth
+                .iter()
+                .filter(|s| {
+                    s.emb_channels == base.emb_channels
+                        && s.sampling_rate == base.sampling_rate
+                        && s.f0 == base.f0
+                })
+                .cloned()
+                .collect()
+        } else {
+            all_pth.clone()
+        };
+
+        ui.label(
+            RichText::new("Blend up to 4 compatible PyTorch RVC models.")
+                .size(12.5)
+                .color(palette.muted),
+        );
+        ui.add_space(8.0);
+
+        for row_idx in 0..self.merge_rows.len() {
+            let (mut slot_sel, mut weight) = self.merge_rows[row_idx];
+            ui.horizontal(|ui| {
+                let label = slot_sel
+                    .and_then(|id| all_pth.iter().find(|s| s.id == id))
+                    .map_or_else(
+                        || String::from("Select model"),
+                        |s| format!("#{} {}", s.id, s.name),
+                    );
+                ComboBox::from_id_salt(("merge-slot", row_idx))
+                    .selected_text(label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut slot_sel, None, "None");
+                        let list = if row_idx == 0 { &all_pth } else { &compatible };
+                        for slot in list {
+                            ui.selectable_value(
+                                &mut slot_sel,
+                                Some(slot.id),
+                                format!("#{} {} ({} Hz)", slot.id, slot.name, slot.sampling_rate),
+                            );
+                        }
+                    });
+                ui.add(egui::Slider::new(&mut weight, 0..=100).suffix("%"));
+            });
+            self.merge_rows[row_idx] = (slot_sel, weight);
+        }
+
+        ui.horizontal(|ui| {
+            if self.merge_rows.len() < 4
+                && studio::pill_button(ui, palette, "+ Add model", PillStyle::Secondary, true)
+                    .clicked()
+            {
+                self.merge_rows.push((None, 0));
+            }
+            if self.merge_rows.len() > 2
+                && studio::pill_button(ui, palette, "Remove last", PillStyle::Secondary, true)
+                    .clicked()
+            {
+                self.merge_rows.pop();
+            }
+        });
+
+        ui.add_space(10.0);
+        let pairs: Vec<(PathBuf, f32)> = self
+            .merge_rows
+            .iter()
+            .filter_map(|(id, w)| {
+                let id = (*id)?;
+                if *w == 0 {
+                    return None;
+                }
+                let slot = compatible.iter().find(|s| s.id == id)?;
+                Some((slot.voice_path.clone(), *w as f32))
+            })
+            .collect();
+
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::DragValue::new(&mut self.merge_target_slot)
+                    .range(0..=crate::slots::SLOT_COUNT - 1)
+                    .prefix("Target slot #"),
+            );
+            if studio::pill_button(
+                ui,
+                palette,
+                "Merge into slot",
+                PillStyle::Primary,
+                idle && !pairs.is_empty(),
+            )
+            .clicked()
+            {
+                let target = self.merge_target_slot;
+                let pairs = pairs.clone();
+                let backend = self.backend;
+                self.model_task("Merging models into slot...", "Merged model installed", move |engine| {
+                    let merged = crate::checkpoint::Checkpoint::merge(&pairs)?;
+                    let (root, assets) = {
+                        let state = engine.lock().unwrap();
+                        (
+                            state.model_root.clone(),
+                            state.paths.clone().unwrap_or_default(),
+                        )
+                    };
+                    let staging = crate::slots::Slot::prepare(&root, target, &assets)?;
+                    merged.save_pytorch(&staging.payload.join("merged.pth"))?;
+                    let slot = staging.candidate("merged.pth", None)?;
+                    crate::management::install(engine, target, staging, slot)?;
+                    crate::management::select_model_with_backend(
+                        engine,
+                        i64::from(target),
+                        Some(backend),
+                        true,
+                    )
+                });
+                self.modal = None;
+            }
+            if studio::pill_button(
+                ui,
+                palette,
+                "Save merged .pth...",
+                PillStyle::Secondary,
+                idle && !pairs.is_empty(),
+            )
+            .clicked()
+                && let Some(output) = rfd::FileDialog::new()
+                    .add_filter("PyTorch checkpoint", &["pth"])
+                    .set_file_name("merged.pth")
+                    .save_file()
+            {
+                self.model_task("Merging checkpoints...", "Merged checkpoint saved", move |_| {
+                    anyhow::ensure!(
+                        !crate::slots::is_redirect(&output)?,
+                        "Invalid merged checkpoint path"
+                    );
+                    let merged = crate::checkpoint::Checkpoint::merge(&pairs)?;
+                    let temp = output.with_file_name(format!(".merge-{}", uuid::Uuid::new_v4()));
+                    merged.save_pytorch(&temp)?;
+                    if let Err(error) = std::fs::rename(&temp, &output) {
+                        let _ = std::fs::remove_file(&temp);
+                        return Err(error.into());
+                    }
+                    Ok(())
+                });
+            }
+        });
+    }
+
+    fn render_advanced_modal(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        let idle = self.model_idle();
+        let old_controls = self.controls;
+        labeled_row(ui, "Crossfade", |ui| {
+            ui.add_enabled_ui(!self.converting(), |ui| {
+                ui.add(
+                    egui::Slider::new(&mut self.controls.overlap_seconds, 0.05..=0.20)
+                        .step_by(0.01)
+                        .suffix(" s")
+                        .clamping(SliderClamping::Never),
+                );
+            });
+        });
+        labeled_row(ui, "SilenceFront", |ui| {
+            ui.checkbox(
+                &mut self.controls.silence_front,
+                "Trim leading silence window before pitch extraction",
+            );
+        });
+        labeled_row(ui, "Protect", |ui| {
+            ui.add(
+                egui::Slider::new(&mut self.controls.protect, 0.0..=0.5)
+                    .step_by(0.05),
+            );
+        });
+        if self.controls != old_controls {
+            self.controls_dirty = true;
+        }
+
+        ui.add_space(6.0);
+        ui.add_enabled_ui(idle, |ui| {
+            if ui
+                .checkbox(&mut self.use_onnx, "Convert to ONNX / Use exported ONNX")
+                .changed()
+            {
+                let value = self.use_onnx;
+                self.model_task("Updating ONNX mode...", "ONNX mode updated", move |engine| {
+                    crate::management::update_inference(
+                        engine,
+                        crate::management::InferenceSetting::UseOnnx(value),
+                    )
+                });
+            }
+            if ui
+                .checkbox(&mut self.force_fp32, "Force FP32 precision")
+                .changed()
+            {
+                let value = self.force_fp32;
+                self.model_task(
+                    "Updating precision...",
+                    "Precision updated",
+                    move |engine| {
+                        crate::management::update_inference(
+                            engine,
+                            crate::management::InferenceSetting::ForceFp32(value),
+                        )
+                    },
+                );
+            }
+        });
+        ui.checkbox(
+            &mut self.skip_passthrough_confirm,
+            "Skip Pass-through confirmation dialog",
+        );
+
+        ui.add_space(8.0);
+        ui.collapsing("Custom embedder & pitch paths", |ui| {
+            ui.add_enabled_ui(idle, |ui| {
+                file_picker_row(
+                    ui,
+                    "ContentVec",
+                    &mut self.paths.contentvec,
+                    "ONNX model",
+                    &["onnx"],
+                );
+                let mut pitch = self.paths.pitch.clone().unwrap_or_default();
+                if file_picker_row(
+                    ui,
+                    "Pitch model",
+                    &mut pitch,
+                    "Pitch model",
+                    &["onnx", "pt", "pth", "safetensors"],
+                ) {
+                    self.paths.pitch = Some(pitch);
+                    self.pitch_detector = None;
+                }
+                if studio::pill_button(ui, palette, "Apply custom paths", PillStyle::Primary, idle)
+                    .clicked()
+                {
+                    let custom = self.paths.clone();
+                    let backend = self.backend;
+                    let pitch_detector = self.pitch_detector.clone();
+                    self.model_task(
+                        "Applying model paths...",
+                        "Model paths applied",
+                        move |engine| {
+                            let force_fp32 = engine.lock().unwrap().force_fp32;
+                            let configured =
+                                custom.configured(pitch_detector.as_deref(), force_fp32)?;
+                            if configured.voice.as_os_str().is_empty() {
+                                return Ok(());
+                            }
+                            let model = configured.open(backend)?;
+                            let mut state = engine.lock().unwrap();
+                            let slot = state.selected_slot;
+                            state.pitch_detector = pitch_detector;
+                            state.change_model(configured, backend, model, slot);
+                            state.save_settings()
+                        },
+                    );
+                }
+            });
+        });
+    }
+
+    fn render_server_info_modal(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: &Palette,
+    ) {
+        let api_url = format!("http://{}", self.address);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Client API:").color(palette.muted));
+            ui.label(RichText::new(&api_url).strong().color(palette.accent));
+            if studio::pill_button(ui, palette, "Copy URL", PillStyle::Secondary, true).clicked() {
+                ctx.copy_text(api_url);
+            }
+            if studio::pill_button(ui, palette, "Copy JSON", PillStyle::Secondary, true).clicked()
+            {
+                ctx.copy_text(self.server_info_cache.clone());
+            }
+            if studio::pill_button(ui, palette, "Refresh", PillStyle::Secondary, true).clicked()
+                && let Ok(state) = self.engine.try_lock()
+            {
+                self.server_info_cache =
+                    serde_json::to_string_pretty(&state.info()).unwrap_or_default();
+            }
+        });
+        ui.add_space(8.0);
+        egui::ScrollArea::vertical()
+            .id_salt("server-info-json")
+            .max_height(380.0)
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.server_info_cache.as_str())
+                        .code_editor()
+                        .desired_width(f32::INFINITY),
+                );
+            });
+    }
+
+    fn render_passthrough_confirm_modal(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        ui.label(
+            RichText::new("Pass-through routes your microphone directly to the output without voice conversion. Be careful of speaker feedback if using open speakers.")
+                .color(palette.ink),
+        );
+        ui.add_space(8.0);
+        ui.checkbox(
+            &mut self.skip_passthrough_confirm,
+            "Don't ask again this session",
+        );
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            if studio::pill_button(ui, palette, "Cancel", PillStyle::Secondary, true).clicked() {
+                self.modal = None;
+            }
+            if studio::pill_button(ui, palette, "Enable pass-through", PillStyle::Primary, true)
+                .clicked()
+            {
+                self.pass_through = true;
+                self.pass_through_dirty = true;
+                self.modal = None;
+            }
+        });
+    }
+
+    fn render_quick_load_modal(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        let idle = self.model_idle();
+        file_picker_row(
+            ui,
+            "RVC voice",
+            &mut self.quick_paths.voice,
+            "RVC model",
+            &["pth", "safetensors", "onnx"],
+        );
+        file_picker_row(
+            ui,
+            "ContentVec",
+            &mut self.quick_paths.contentvec,
+            "ONNX model",
+            &["onnx"],
+        );
+        ui.horizontal(|ui| {
+            let mut pitch = self.quick_paths.pitch.clone().unwrap_or_default();
+            if file_picker_row(
+                ui,
+                "Pitch model",
+                &mut pitch,
+                "Pitch model",
+                &["onnx", "pt", "pth", "safetensors"],
+            ) {
+                self.quick_paths.pitch = Some(pitch);
+            }
+            if self.quick_paths.pitch.is_some() && ui.small_button("Clear").clicked() {
+                self.quick_paths.pitch = None;
+            }
+        });
+        ui.horizontal(|ui| {
+            let mut index = self.quick_paths.index.clone().unwrap_or_default();
+            if file_picker_row(ui, "FAISS index", &mut index, "FAISS index", &["index"]) {
+                self.quick_paths.index = Some(index);
+            }
+            if self.quick_paths.index.is_some() && ui.small_button("Clear").clicked() {
+                self.quick_paths.index = None;
+            }
+        });
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            if studio::pill_button(ui, palette, "Cancel", PillStyle::Secondary, true).clicked() {
+                self.modal = None;
+            }
+            let ready = idle && !self.quick_paths.voice.as_os_str().is_empty();
+            if studio::pill_button(ui, palette, "Load directly", PillStyle::Primary, ready)
+                .clicked()
+            {
+                let mut paths = self.quick_paths.clone();
+                paths.pitch = paths.pitch.filter(|p| !p.as_os_str().is_empty());
+                let backend = self.backend;
+                let pitch_detector = self.pitch_detector.clone();
+                self.model_task("Loading model...", "Model loaded", move |engine| {
+                    let force_fp32 = engine.lock().unwrap().force_fp32;
+                    let configured = paths.configured(pitch_detector.as_deref(), force_fp32)?;
+                    let model = configured.open(backend)?;
+                    let mut state = engine.lock().unwrap();
+                    state.pitch_detector = pitch_detector;
+                    state.change_model(configured, backend, model, None);
+                    state.save_settings()
+                });
+                self.modal = None;
+            }
+        });
+    }
+
+    fn render_reset_confirm_modal(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        ui.label(
+            RichText::new("Reset pitch, chunk, sample rate, device selections, and inference options back to defaults? Installed voice slots will be kept.")
+                .color(palette.ink),
+        );
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            if studio::pill_button(ui, palette, "Cancel", PillStyle::Secondary, true).clicked() {
+                self.modal = None;
+            }
+            if studio::pill_button(
+                ui,
+                palette,
+                "Reset settings",
+                PillStyle::Danger,
+                self.model_idle(),
+            )
+            .clicked()
+            {
+                let engine = self.engine.clone();
+                let result = {
+                    let mut state = engine.lock().unwrap();
+                    let res = state.reset_settings();
+                    if res.is_ok() {
+                        self.sync_from_reset(&state);
+                    }
+                    res
+                };
+                match result {
+                    Ok(()) => {
+                        self.error = None;
+                        self.status = Some("Settings reset to defaults".into());
+                    }
+                    Err(error) => {
+                        self.error = Some(format!("{error:#}"));
+                    }
+                }
+                self.modal = None;
+            }
+        });
     }
 }
 
 impl eframe::App for Desktop {
     fn update(&mut self, context: &egui::Context, _: &mut eframe::Frame) {
-        self.poll_loading();
-        if let Some(live) = &self.live {
-            let error = live.take_error();
-            if let Some(error) = error {
-                self.error = Some(error);
-                self.live = None;
-            }
+        if self.applied_theme != Some(self.theme) {
+            studio::apply_theme(context, self.theme);
+            self.applied_theme = Some(self.theme);
         }
+        let palette = Palette::for_mode(self.theme);
+        self.poll_loading();
+        self.poll_live_meter();
         self.sync_engine(context);
 
-        egui::CentralPanel::default().show(context, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.add_space(14.0);
-                ui.label(RichText::new("Voice Changer").size(32.0).strong());
-                ui.add_space(14.0);
-                let model_idle =
-                    self.loading.is_none() && self.live.is_none() && !self.server_local;
-                ui.group(|ui| {
-                    ui.set_width(ui.available_width());
-                    ui.heading("Model");
-                    ui.add_enabled_ui(model_idle, |ui| {
-                        Self::model_picker(
-                            ui,
-                            "RVC voice",
-                            &mut self.paths.voice,
-                            &["pth", "safetensors", "onnx"],
-                        );
-                        Self::model_picker(ui, "ContentVec", &mut self.paths.contentvec, &["onnx"]);
-                        ui.horizontal(|ui| {
-                            let mut pitch = self.paths.pitch.clone().unwrap_or_default();
-                            if Self::file_picker(
-                                ui,
-                                "Pitch model",
-                                &mut pitch,
-                                "Model",
-                                &["onnx", "pt", "pth", "safetensors"],
-                            ) {
-                                self.paths.pitch = Some(pitch);
-                                self.pitch_detector = None;
-                            }
-                            if self
-                                .paths
-                                .pitch
-                                .as_ref()
-                                .is_some_and(|p| !p.as_os_str().is_empty())
-                                && ui.button("Clear").clicked()
-                            {
-                                self.paths.pitch = None;
-                                self.pitch_detector = None;
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            let mut index = self.paths.index.clone().unwrap_or_default();
-                            if Self::file_picker(
-                                ui,
-                                "FAISS index",
-                                &mut index,
-                                "FAISS index",
-                                &["index"],
-                            ) {
-                                self.paths.index = Some(index);
-                            }
-                            if self
-                                .paths
-                                .index
-                                .as_ref()
-                                .is_some_and(|p| !p.as_os_str().is_empty())
-                                && ui.button("Clear").clicked()
-                            {
-                                self.paths.index = None;
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ComboBox::from_label("Inference backend")
-                                .selected_text(self.backend.name())
-                                .show_ui(ui, |ui| {
-                                    let backends = [
-                                        Some(Backend::Cpu),
-                                        Some(Backend::Cuda(0)),
-                                        cfg!(windows).then_some(Backend::DirectMl(0)),
-                                        cfg!(target_os = "linux").then_some(Backend::Rocm(0)),
-                                        cfg!(target_os = "macos").then_some(Backend::CoreMl),
-                                    ];
-                                    for backend in backends.into_iter().flatten() {
-                                        ui.selectable_value(
-                                            &mut self.backend,
-                                            backend,
-                                            backend.name(),
-                                        );
-                                    }
+        self.render_header(context, &palette);
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(palette.page).inner_margin(16.0))
+            .show(context, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("main-workspace-scroll")
+                    .show(ui, |ui| {
+                        centered_workspace(ui, WORKSPACE_MAX_WIDTH, |ui| {
+                            self.render_intro_and_banners(ui, &palette);
+
+                            let width = ui.available_width();
+                            if width >= 850.0 {
+                                let gap = 16.0;
+                                let left_w = ((width - gap) * 5.0 / 12.0).max(300.0);
+                                let right_w = (width - gap - left_w).max(380.0);
+                                ui.horizontal_top(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_width(left_w);
+                                        self.render_voice_library_card(ui, context, &palette);
+                                    });
+                                    ui.add_space(gap);
+                                    ui.vertical(|ui| {
+                                        ui.set_width(right_w);
+                                        self.render_live_conversion_card(ui, context, &palette);
+                                    });
                                 });
-                            if ui
-                                .add_enabled(
-                                    !self.paths.voice.as_os_str().is_empty(),
-                                    egui::Button::new("Load model"),
-                                )
-                                .clicked()
-                            {
-                                self.load();
+                            } else {
+                                self.render_voice_library_card(ui, context, &palette);
+                                ui.add_space(16.0);
+                                self.render_live_conversion_card(ui, context, &palette);
                             }
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            const PITCH_DETECTORS: &[(Option<&str>, &str)] = &[
-                                (None, "Custom file"),
-                                (Some("rmvpe_onnx"), "RMVPE (ONNX)"),
-                                (Some("rmvpe"), "RMVPE (PyTorch)"),
-                                (Some("fcpe_onnx"), "FCPE (ONNX)"),
-                                (Some("fcpe"), "FCPE (PyTorch)"),
-                                (Some("crepe_tiny_onnx"), "CREPE Tiny (ONNX)"),
-                                (Some("crepe_tiny"), "CREPE Tiny (PyTorch)"),
-                                (Some("crepe_full_onnx"), "CREPE Full (ONNX)"),
-                                (Some("crepe_full"), "CREPE Full (PyTorch)"),
-                            ];
-                            let selected_label = PITCH_DETECTORS
-                                .iter()
-                                .find(|(value, _)| *value == self.pitch_detector.as_deref())
-                                .map_or_else(
-                                    || self.pitch_detector.as_deref().unwrap_or("Custom file"),
-                                    |(_, label)| *label,
-                                );
-                            let previous_pitch = self.pitch_detector.clone();
-                            ComboBox::from_label("Pitch detector")
-                                .selected_text(selected_label)
-                                .show_ui(ui, |ui| {
-                                    for &(value, label) in PITCH_DETECTORS {
-                                        let next = value.map(str::to_owned);
-                                        ui.selectable_value(&mut self.pitch_detector, next, label);
-                                    }
-                                });
-                            if self.pitch_detector != previous_pitch {
-                                let next = self.pitch_detector.clone();
-                                self.model_task(
-                                    "Updating pitch detector...",
-                                    "Pitch detector updated",
-                                    move |engine| {
-                                        crate::management::update_inference(
-                                            engine,
-                                            crate::management::InferenceSetting::PitchDetector(
-                                                next,
-                                            ),
-                                        )
-                                    },
-                                );
-                            }
-                            if ui
-                                .checkbox(&mut self.use_onnx, "Use exported ONNX")
-                                .on_hover_text(
-                                    "Export and use cached ONNX files for stored model slots",
-                                )
-                                .changed()
-                            {
-                                let value = self.use_onnx;
-                                self.model_task(
-                                    "Updating ONNX mode...",
-                                    "ONNX mode updated",
-                                    move |engine| {
-                                        crate::management::update_inference(
-                                            engine,
-                                            crate::management::InferenceSetting::UseOnnx(value),
-                                        )
-                                    },
-                                );
-                            }
-                            if ui
-                                .checkbox(&mut self.force_fp32, "Force FP32")
-                                .on_hover_text(
-                                    "Use FP32 ONNX models instead of .fp16.onnx variants",
-                                )
-                                .changed()
-                            {
-                                let value = self.force_fp32;
-                                self.model_task(
-                                    "Updating precision...",
-                                    "Precision updated",
-                                    move |engine| {
-                                        crate::management::update_inference(
-                                            engine,
-                                            crate::management::InferenceSetting::ForceFp32(value),
-                                        )
-                                    },
-                                );
-                            }
-                        });
-                    });
-                    ui.add_enabled_ui(model_idle, |ui| {
-                        ui.collapsing("Model library", |ui| self.model_library(ui));
-                    });
-                    if let Some((_, busy, _)) = &self.loading {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(*busy);
-                        });
-                    } else {
-                        if !self.loaded.is_empty() {
-                            ui.label(format!("Loaded {}", self.loaded));
-                        }
-                        if let Some(status) = &self.status {
-                            ui.label(RichText::new(status).weak());
-                        }
-                    }
-                });
-                ui.add_space(12.0);
-                ui.group(|ui| {
-                    ui.set_width(ui.available_width());
-                    ui.heading("Audio");
-                    self.audio_devices(ui);
-                    let old_controls = (self.controls, self.chunk_size);
-                    let old_pass_through = self.pass_through;
-                    let old_recording = self.recording;
-                    let controls = &mut self.controls;
-                    ui.add(
-                        egui::Slider::new(&mut controls.transpose, -24..=24)
-                            .text("Pitch shift")
-                            .suffix(" st"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut controls.formant, -12.0..=12.0)
-                            .text("Formant shift")
-                            .suffix(" st"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut controls.index_ratio, 0.0..=1.0).text("Index mix"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut controls.protect, 0.0..=0.5)
-                            .text("Unvoiced protection"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut controls.silence_db, -120.0..=0.0)
-                            .text("Silence threshold")
-                            .suffix(" dB"),
-                    );
-                    ui.add_enabled_ui(self.live.is_none() && !self.server_local, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::Slider::new(&mut self.chunk_size, 1..=768)
-                                    .text("Chunk size")
-                                    .suffix(" × 128 frames"),
-                            );
+
+                            ui.add_space(20.0);
                             ui.label(
-                                RichText::new(format!(
-                                    "(~{:.0} ms)",
-                                    self.chunk_size as f32 * 128.0 / 48.0
-                                ))
-                                .weak(),
+                                RichText::new("Audio settings")
+                                    .size(19.0)
+                                    .strong()
+                                    .color(palette.ink),
                             );
-                        });
-                        ui.checkbox(&mut self.pass_through, "Pass-through");
-                        ui.collapsing("Advanced", |ui| {
-                            ui.add(
-                                egui::DragValue::new(&mut controls.speaker)
-                                    .range(0..=65_535)
-                                    .prefix("Speaker ID "),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut controls.overlap_seconds, 0.0..=0.25)
-                                    .text("Crossfade")
-                                    .suffix(" s"),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut controls.context_seconds, 0.0..=3.0)
-                                    .text("Context")
-                                    .suffix(" s"),
-                            );
+                            ui.add_space(10.0);
+
+                            if width >= 850.0 {
+                                let gap = 16.0;
+                                let half = ((width - gap) * 0.5).max(320.0);
+                                ui.horizontal_top(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_width(half);
+                                        self.render_devices_card(ui, &palette);
+                                    });
+                                    ui.add_space(gap);
+                                    ui.vertical(|ui| {
+                                        ui.set_width(half);
+                                        self.render_quality_card(ui, &palette);
+                                    });
+                                });
+                            } else {
+                                self.render_devices_card(ui, &palette);
+                                ui.add_space(16.0);
+                                self.render_quality_card(ui, &palette);
+                            }
+
+                            ui.add_space(14.0);
                         });
                     });
-                    ui.checkbox(&mut self.recording, "Record input and output");
-                    if (self.controls, self.chunk_size) != old_controls {
-                        self.controls_dirty = true;
-                    }
-                    if self.pass_through != old_pass_through {
-                        self.pass_through_dirty = true;
-                    }
-                    if self.recording != old_recording {
-                        self.recording_dirty = true;
-                    }
-                    ui.add_space(8.0);
-                    if let Some(live) = &self.live {
-                        let meter = live.meter.lock().unwrap();
-                        let level = meter.volume.max(0.0).sqrt().clamp(0.0, 1.0);
-                        ui.add(egui::ProgressBar::new(level).text("Input level"));
-                        let timing = format!(
-                            "{:.0} ms processing / {:.0} ms audio",
-                            meter.processing_seconds * 1000.0,
-                            meter.block_seconds * 1000.0
-                        );
-                        if meter.processing_seconds > meter.block_seconds {
-                            ui.colored_label(AMBER, timing);
-                        } else {
-                            ui.label(timing);
-                        }
-                        drop(meter);
-                        if ui.button("Stop").clicked() {
-                            self.live = None;
-                            self.server_local = false;
-                        }
-                    } else {
-                        let can_start = self.loading.is_none()
-                            && !self.server_local
-                            && (self.model_ready || self.pass_through);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(can_start, egui::Button::new("Start"))
-                                .clicked()
-                            {
-                                self.error = self.start().err().map(|error| format!("{error:#}"));
-                            }
-                            if self.server_local {
-                                ui.label(
-                                    RichText::new("Server audio is active via Client API").weak(),
-                                );
-                            } else if !(self.model_ready || self.pass_through) {
-                                ui.label(
-                                    RichText::new("Load a model or enable Pass-through to start")
-                                        .weak(),
-                                );
-                            }
-                        });
-                    }
-                });
-                let mut dismiss_error = false;
-                if let Some(error) = &self.error {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(Color32::LIGHT_RED, error);
-                        if ui.small_button("Dismiss").clicked() {
-                            dismiss_error = true;
-                        }
-                    });
-                }
-                if dismiss_error {
-                    self.error = None;
-                }
-                ui.add_space(12.0);
-                let server_error = self.server_error.lock().unwrap();
-                if let Some(error) = server_error.as_ref() {
-                    ui.colored_label(
-                        Color32::LIGHT_RED,
-                        format!("Client API failed to start. {error}"),
-                    );
-                } else {
-                    ui.label(RichText::new(format!("Client API  http://{}", self.address)).weak());
-                }
             });
-        });
+
+        self.render_modal(context, &palette);
 
         let any_dirty = self.controls_dirty
             || self.pass_through_dirty
@@ -1539,6 +3590,94 @@ impl eframe::App for Desktop {
     }
 }
 
+fn centered_workspace(ui: &mut egui::Ui, max_width: f32, content: impl FnOnce(&mut egui::Ui)) {
+    let avail = ui.available_width();
+    let target = avail.min(max_width);
+    let pad = ((avail - target) * 0.5).max(0.0);
+    ui.horizontal(|ui| {
+        if pad > 0.0 {
+            ui.add_space(pad);
+        }
+        ui.vertical(|ui| {
+            ui.set_width(target);
+            content(ui);
+        });
+    });
+}
+
+fn labeled_row(ui: &mut egui::Ui, label: &str, widget: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(108.0, 22.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(RichText::new(label).size(12.5));
+            },
+        );
+        widget(ui);
+    });
+}
+
+fn file_picker_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    path: &mut PathBuf,
+    filter_name: &str,
+    formats: &[&str],
+) -> bool {
+    let mut picked = false;
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(96.0, 22.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(title);
+            },
+        );
+        if ui.button("Browse...").clicked()
+            && let Some(file) = rfd::FileDialog::new()
+                .add_filter(filter_name, formats)
+                .pick_file()
+        {
+            *path = file;
+            picked = true;
+        }
+        if path.as_os_str().is_empty() {
+            ui.label(RichText::new("None selected").weak());
+        } else {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("Selected file");
+            ui.label(RichText::new(name).weak())
+                .on_hover_text(path.display().to_string());
+        }
+    });
+    picked
+}
+
+fn pitch_label(key: &str) -> &str {
+    PITCH_DETECTORS
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map_or(key, |(_, label)| *label)
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
+fn is_safe_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.starts_with("https://") || trimmed.starts_with("http://")
+}
+
 fn portaudio_configured() -> bool {
     #[cfg(windows)]
     {
@@ -1563,7 +3702,7 @@ fn selected_device(
 
 fn device_picker(
     ui: &mut egui::Ui,
-    label: &str,
+    id: &str,
     default: &str,
     devices: &DeviceList,
     index: &mut Option<usize>,
@@ -1571,7 +3710,7 @@ fn device_picker(
     let name = index
         .and_then(|index| devices.get(index))
         .map_or(default, |(name, _)| name.as_str());
-    ComboBox::from_label(label)
+    ComboBox::from_id_salt(id)
         .selected_text(name)
         .show_ui(ui, |ui| {
             ui.selectable_value(index, None, default);
@@ -1581,32 +3720,14 @@ fn device_picker(
         });
 }
 
-fn slot_picker(
-    ui: &mut egui::Ui,
-    label: &str,
-    slots: &[(u32, String, bool)],
-    include_onnx: bool,
-    selection: &mut Option<u32>,
-) {
-    let name = selection
-        .and_then(|id| {
-            slots
-                .iter()
-                .find(|(index, _, is_onnx)| *index == id && (include_onnx || !*is_onnx))
-        })
-        .map_or_else(
-            || String::from("Select a slot"),
-            |(id, name, _)| format!("{id}  {name}"),
-        );
-    ComboBox::from_label(label)
-        .selected_text(name)
-        .show_ui(ui, |ui| {
-            for (id, name, is_onnx) in slots {
-                if include_onnx || !*is_onnx {
-                    ui.selectable_value(selection, Some(*id), format!("{id}  {name}"));
-                }
-            }
-        });
+#[cfg(windows)]
+fn is_asio_device(devices: &[serde_json::Value], id: i32) -> bool {
+    id >= 0
+        && devices
+            .iter()
+            .find(|d| d["index"].as_i64() == Some(i64::from(id)))
+            .and_then(|d| d["hostAPI"].as_str())
+            .is_some_and(|host| host.to_ascii_uppercase().contains("ASIO"))
 }
 
 #[cfg(windows)]
@@ -1647,24 +3768,38 @@ fn resolve_portaudio_devices(settings: &mut audio::ServerAudio) {
 #[cfg(windows)]
 fn native_device_picker(
     ui: &mut egui::Ui,
-    label: &str,
+    salt: &str,
     fallback: &str,
     devices: &[serde_json::Value],
     id: &mut i32,
+    host_filter: &str,
 ) -> bool {
     let before = *id;
     let name = native_device_name(devices, *id).unwrap_or_else(|| fallback.to_owned());
-    ComboBox::from_label(label)
+    ComboBox::from_id_salt(salt)
         .selected_text(name)
         .show_ui(ui, |ui| {
             ui.selectable_value(id, -1, fallback);
             for device in devices {
-                if let Some(index) = device["index"].as_i64()
-                    && let Some(label) = audio::device_label(device)
-                {
-                    ui.selectable_value(id, index as i32, label);
+                let Some(index) = device["index"].as_i64() else {
+                    continue;
+                };
+                let index_i32 = index as i32;
+                let matches_filter = host_filter == "ALL"
+                    || index_i32 == *id
+                    || device["hostAPI"].as_str() == Some(host_filter);
+                if matches_filter && let Some(label) = audio::device_label(device) {
+                    ui.selectable_value(id, index_i32, label);
                 }
             }
         });
     before != *id
+}
+
+fn driver_display_name() -> &'static str {
+    match audio::driver_name() {
+        "portaudio" => "PortAudio",
+        "cpal" => "CPAL",
+        other => other,
+    }
 }

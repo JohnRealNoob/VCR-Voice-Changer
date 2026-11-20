@@ -208,7 +208,7 @@ impl Default for ConversionSettings {
             overlap_seconds: 0.1,
             index_ratio: 0.0,
             protect: 0.5,
-            silence_front: false,
+            silence_front: true,
         }
     }
 }
@@ -395,6 +395,8 @@ pub struct Model {
     voice_inputs: Vec<Input>,
     embedder_fp16: bool,
     history: Vec<f32>,
+    audio_buffer: Vec<f32>,
+    pitch_raw_buffer: Vec<f32>,
     aligner: Aligner,
     stream_shape: Option<(u32, u32, usize, usize, usize)>,
 }
@@ -500,6 +502,8 @@ impl Model {
             voice_inputs,
             embedder_fp16,
             history: Vec::new(),
+            audio_buffer: Vec::new(),
+            pitch_raw_buffer: Vec::new(),
             aligner: Aligner::new(0, 0),
             stream_shape: None,
         })
@@ -515,6 +519,8 @@ impl Model {
 
     pub fn reset(&mut self) {
         self.history.clear();
+        self.audio_buffer.clear();
+        self.pitch_raw_buffer.clear();
         self.aligner.reset();
     }
 
@@ -536,10 +542,22 @@ impl Model {
         let shape = (input_rate, output_rate, audio.len(), overlap, context);
         if self.stream_shape != Some(shape) {
             self.history.clear();
+            self.audio_buffer.clear();
+            self.pitch_raw_buffer.clear();
             self.aligner = Aligner::new(overlap, search);
             self.stream_shape = Some(shape);
         }
         let chunk = resample(audio, input_rate, FEATURE_RATE);
+        let overlap_16k = overlap * FEATURE_RATE as usize / output_rate as usize;
+        let audio_buffer_len = (chunk.len() + overlap_16k).max(1);
+        self.audio_buffer.resize(audio_buffer_len, 0.0);
+        circular_write(&mut self.audio_buffer, &chunk);
+        let volume = rms(&self.audio_buffer);
+
+        if volume < 10_f32.powf(settings.silence_db / 20.0) {
+            return Ok((self.aligner.fade_out(block), volume));
+        }
+
         let return_frames =
             (((block + overlap + search) * 100).div_ceil(output_rate as usize)).max(1);
         let frame_count = (context
@@ -549,15 +567,7 @@ impl Model {
             .max(return_frames + 4);
         let length = frame_count * HOP;
         self.history.resize(length, 0.0);
-        self.history.rotate_left(chunk.len());
-        self.history[length - chunk.len()..].copy_from_slice(&chunk);
-        let volume_frames = chunk.len() + overlap * FEATURE_RATE as usize / output_rate as usize;
-        let volume = rms(&self.history[length.saturating_sub(volume_frames)..]);
-
-        if volume < 10_f32.powf(settings.silence_db / 20.0) {
-            self.aligner.reset();
-            return Ok((vec![0.0; block], volume));
-        }
+        circular_write(&mut self.history, &chunk);
 
         let layer = self.metadata.layer.unwrap_or(9);
         let embed_input = tensor(&[1, length], self.history.clone(), self.embedder_fp16)?;
@@ -588,7 +598,6 @@ impl Model {
         let formant_length = (return_frames as f32 * formant_factor).ceil() as usize;
         let (pitch, pitchf) = if let Some(pitch) = &mut self.pitch {
             let front = if settings.silence_front {
-                let context = (settings.context_seconds * FEATURE_RATE as f32) as usize;
                 context
                     .saturating_sub(5 * HOP)
                     .min(self.history.len().saturating_sub(HOP))
@@ -597,25 +606,24 @@ impl Model {
             } else {
                 0
             };
-            let mut fine = pitch.predict(&self.history[front..])?;
-            if front > 0 {
-                let missing = frame_count.saturating_sub(fine.len());
-                let mut padded = vec![0.0; missing];
-                padded.extend(fine);
-                fine = padded;
-            }
+            let expected_raw = (self.history.len() - front) / HOP;
+            let mut raw = pitch.predict(&self.history[front..])?;
             ensure!(
-                fine.len() >= frame_count,
+                !raw.is_empty() && raw.len() >= expected_raw,
                 "Pitch model returned too few frames"
             );
-            fine.drain(..fine.len() - frame_count);
+            for value in &mut raw {
+                if !value.is_finite() || *value < 0.0 {
+                    *value = 0.0;
+                }
+            }
+            self.pitch_raw_buffer.resize(frame_count + 1, 0.0);
+            circular_write(&mut self.pitch_raw_buffer, &raw);
+            let mut fine = self.pitch_raw_buffer[1..].to_vec();
+            debug_assert_eq!(fine.len(), frame_count);
             let shift = 2_f32.powf((settings.transpose as f32 - settings.formant) / 12.0);
             fine.iter_mut().for_each(|frequency| {
-                *frequency = if frequency.is_finite() {
-                    frequency.max(0.0) * shift
-                } else {
-                    0.0
-                };
+                *frequency *= shift;
             });
             let coarse = fine.iter().copied().map(coarse_pitch).collect();
             fine.iter_mut()
@@ -687,7 +695,13 @@ impl Model {
         let output = outputs.get("audio").context("RVC did not return audio")?;
         let (_, mut samples) = float_output(output)?;
         let model_rate = self.metadata.sample_rate;
-        let output_prefix = (formant_length * model_rate as usize) / 100;
+        let model_window = (model_rate / 100) as usize;
+        let scaled_window = ((model_window as f32 * formant_factor).floor() as usize).max(1);
+        let output_prefix = if scaled_window != model_window {
+            return_frames * scaled_window
+        } else {
+            (formant_length * model_rate as usize) / 100
+        };
         if samples.len() > output_prefix {
             if self
                 .voice_inputs
@@ -707,7 +721,7 @@ impl Model {
                 0.0
             };
         }
-        let scaled_rate = ((model_rate / 100) as f32 * formant_factor).floor() as u32 * 100;
+        let scaled_rate = scaled_window as u32 * 100;
         if scaled_rate != output_rate {
             samples = resample(&samples, scaled_rate, output_rate);
         }
@@ -717,6 +731,19 @@ impl Model {
             .context("RVC returned a shorter block than requested")?;
         Ok((result, volume))
     }
+}
+
+fn circular_write(target: &mut [f32], incoming: &[f32]) {
+    if target.is_empty() || incoming.is_empty() {
+        return;
+    }
+    if incoming.len() >= target.len() {
+        target.copy_from_slice(&incoming[incoming.len() - target.len()..]);
+        return;
+    }
+    target.rotate_left(incoming.len());
+    let start = target.len() - incoming.len();
+    target[start..].copy_from_slice(incoming);
 }
 
 fn tensor(shape: &[usize], values: Vec<f32>, fp16: bool) -> Result<DynValue> {
@@ -812,4 +839,25 @@ fn crepe_pitch(session: &mut Session, audio: &[f32], fp16: bool) -> Result<Vec<f
             }
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn circular_write_preserves_pitch_history_across_short_and_long_slices() {
+        let mut buf = vec![0.0; 6];
+        circular_write(&mut buf, &[100.0, 110.0, 120.0]);
+        assert_eq!(buf, [0.0, 0.0, 0.0, 100.0, 110.0, 120.0]);
+        circular_write(&mut buf, &[130.0, 140.0, 150.0, 160.0]);
+        assert_eq!(buf, [110.0, 120.0, 130.0, 140.0, 150.0, 160.0]);
+        circular_write(&mut buf, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        assert_eq!(buf, [3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+    }
+
+    #[test]
+    fn defaults_enable_silence_front() {
+        assert!(ConversionSettings::default().silence_front);
+    }
 }

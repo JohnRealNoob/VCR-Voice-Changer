@@ -138,13 +138,14 @@ pub fn select_model_with_backend(
 }
 
 pub enum InferenceSetting {
+    Backend(Backend),
     PitchDetector(Option<String>),
     UseOnnx(bool),
     ForceFp32(bool),
 }
 
 pub fn update_inference(engine: &SharedEngine, change: InferenceSetting) -> Result<()> {
-    let (backend, mut pitch, mut force_fp32, mut use_onnx) = {
+    let (mut backend, mut pitch, mut force_fp32, mut use_onnx) = {
         let state = engine.lock().unwrap();
         (
             state.backend,
@@ -154,6 +155,7 @@ pub fn update_inference(engine: &SharedEngine, change: InferenceSetting) -> Resu
         )
     };
     match change {
+        InferenceSetting::Backend(next) => backend = next,
         InferenceSetting::PitchDetector(next) => {
             if let Some(ref detector) = next {
                 crate::engine::ModelPaths::default().configured(Some(detector), false)?;
@@ -554,21 +556,35 @@ fn activate_install(
 
 pub async fn export(State(engine): State<SharedEngine>) -> Response {
     run(move || {
-        let slot = {
-            let state = engine.lock().unwrap();
-            state
-                .selected_slot
-                .and_then(|index| state.slots.get(&index).cloned())
-        };
-        if let Some(slot) = slot.filter(|slot| slot.stored && !is_onnx(&slot.paths.voice)) {
-            let (index, destination) = export_slot(&slot)?;
-            let mut state = engine.lock().unwrap();
-            let slot = state.slots.get_mut(&index).context("Slot was removed")?;
-            slot.update_info(export_fields(slot, &destination))?;
+        let slot_id = engine.lock().unwrap().selected_slot;
+        if let Some(slot_id) = slot_id {
+            let slot = engine.lock().unwrap().slots.get(&slot_id).cloned();
+            if slot.is_some_and(|slot| slot.stored && !is_onnx(&slot.paths.voice)) {
+                export_slot_onnx(&engine, slot_id)?;
+            }
         }
         Ok(Value::Null)
     })
     .await
+}
+
+pub fn export_slot_onnx(engine: &SharedEngine, slot_id: u32) -> Result<()> {
+    let slot = engine
+        .lock()
+        .unwrap()
+        .slots
+        .get(&slot_id)
+        .cloned()
+        .filter(|slot| slot.stored)
+        .context("Slot has no stored model")?;
+    ensure!(
+        !is_onnx(&slot.paths.voice),
+        "Slot model is already in ONNX format"
+    );
+    let (index, destination) = export_slot(&slot)?;
+    let mut state = engine.lock().unwrap();
+    let slot = state.slots.get_mut(&index).context("Slot was removed")?;
+    slot.update_info(export_fields(slot, &destination))
 }
 
 fn export_slot(slot: &Slot) -> Result<(u32, PathBuf)> {
@@ -754,55 +770,76 @@ pub async fn asset(State(engine): State<SharedEngine>, request: Request) -> Resp
         let params: AssetRequest = serde_json::from_str(field(&form, "params")?)?;
         ensure!(params.name == "iconFile", "Unsupported model asset");
         let name = simple_filename(&params.file)?;
-        let extension = Path::new(name)
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        ensure!(
-            matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif"),
-            "Invalid asset format"
-        );
         let source = uploaded("", name)?;
-        let mut state = engine.lock().unwrap();
-        let slot = state
-            .slots
-            .get_mut(&params.slot)
-            .filter(|slot| slot.stored)
-            .context("Slot has no model")?;
-        let dir = slot.paths.voice.parent().context("Invalid model slot")?;
-        let destination = dir.join(name);
-        ensure!(
-            !is_redirect(dir)? && !is_redirect(&destination)?,
-            "Invalid asset destination"
-        );
-        ensure!(
-            ["modelFile", "modelFileOnnx", "indexFile"]
-                .iter()
-                .all(|key| !slot.info[key]
-                    .as_str()
-                    .is_some_and(|value| value.eq_ignore_ascii_case(name))),
-            "Invalid asset filename"
-        );
-        ensure!(
-            fs::metadata(&source)?.len() <= 16 << 20,
-            "Model icon is too large"
-        );
-        let mut bytes = Vec::new();
-        fs::File::open(&source)?
-            .take((16 << 20) + 1)
-            .read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= 16 << 20, "Model icon is too large");
-        if destination.exists() {
-            atomic_write(&destination, &bytes)?;
-        } else {
-            write_new(&destination, &bytes)?;
-        }
-        slot.update_info([("iconFile", json!(name))])?;
+        let info = copy_slot_icon(&engine, params.slot, &source, name)?;
         let _ = fs::remove_file(source);
-        Ok(state.info())
+        Ok(info)
     })
     .await
+}
+
+pub fn install_icon_local(engine: &SharedEngine, slot_id: u32, source: &Path) -> Result<()> {
+    ensure!(source.is_file(), "Select an image file");
+    let name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("Invalid image filename")?;
+    let name = simple_filename(name)?;
+    copy_slot_icon(engine, slot_id, source, name).map(|_| ())
+}
+
+fn copy_slot_icon(
+    engine: &SharedEngine,
+    slot_id: u32,
+    source: &Path,
+    name: &str,
+) -> Result<Value> {
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    ensure!(
+        matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif"),
+        "Invalid asset format"
+    );
+    ensure!(!is_redirect(source)?, "Invalid asset source");
+    let mut state = engine.lock().unwrap();
+    let slot = state
+        .slots
+        .get_mut(&slot_id)
+        .filter(|slot| slot.stored)
+        .context("Slot has no model")?;
+    let dir = slot.paths.voice.parent().context("Invalid model slot")?;
+    let destination = dir.join(name);
+    ensure!(
+        !is_redirect(dir)? && !is_redirect(&destination)?,
+        "Invalid asset destination"
+    );
+    ensure!(
+        ["modelFile", "modelFileOnnx", "indexFile"]
+            .iter()
+            .all(|key| !slot.info[key]
+                .as_str()
+                .is_some_and(|value| value.eq_ignore_ascii_case(name))),
+        "Invalid asset filename"
+    );
+    ensure!(
+        fs::metadata(source)?.len() <= 16 << 20,
+        "Model icon is too large"
+    );
+    let mut bytes = Vec::new();
+    fs::File::open(source)?
+        .take((16 << 20) + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 16 << 20, "Model icon is too large");
+    if destination.exists() {
+        atomic_write(&destination, &bytes)?;
+    } else {
+        write_new(&destination, &bytes)?;
+    }
+    slot.update_info([("iconFile", json!(name))])?;
+    Ok(state.info())
 }
 
 fn simple_filename(name: &str) -> Result<&str> {

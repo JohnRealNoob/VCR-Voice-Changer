@@ -18,6 +18,7 @@ mod recording;
 mod rvc;
 mod samples;
 mod slots;
+mod studio;
 mod weights;
 
 use std::{

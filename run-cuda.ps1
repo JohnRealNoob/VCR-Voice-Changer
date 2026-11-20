@@ -2,8 +2,9 @@
 param(
     [string]$SourcePackage = (Join-Path $PSScriptRoot '..\voice-changer\dist\windows-cuda\MMVCServerSIO'),
     [ValidateSet('FCPE', 'RMVPE')]
-    [string]$PitchDetector = 'FCPE',
+    [string]$PitchDetector = 'RMVPE',
     [switch]$HalfPrecision,
+    [switch]$UseCpal,
     [string[]]$AppArguments = @()
 )
 
@@ -26,8 +27,8 @@ $fcpeAvailable = Test-Path -LiteralPath $fcpe -PathType Leaf
 if ($fcpeAvailable) {
     $fcpe = (Resolve-Path -LiteralPath $fcpe).Path
 }
-if (!$fcpeAvailable -and !$PSBoundParameters.ContainsKey('PitchDetector')) {
-    $PitchDetector = 'RMVPE'
+if (!$PSBoundParameters.ContainsKey('PitchDetector') -and !(Test-Path -LiteralPath $rmvpe -PathType Leaf) -and $fcpeAvailable) {
+    $PitchDetector = 'FCPE'
 }
 $pitch = if ($PitchDetector -eq 'FCPE') { $fcpe } else { $rmvpe }
 
@@ -53,6 +54,23 @@ $variables = @{
 }
 if ($fcpeAvailable) {
     $variables['VC_FCPE_PATH'] = $fcpe
+}
+$optionalAssets = @{
+    VC_CREPE_TINY_PATH = (Join-Path $SourcePackage 'pretrain\crepe_onnx_tiny.onnx')
+    VC_CREPE_FULL_PATH = (Join-Path $SourcePackage 'pretrain\crepe_onnx_full.onnx')
+    VC_RMVPE_CHECKPOINT_PATH = (Join-Path $SourcePackage 'pretrain\rmvpe.pt')
+    VC_FCPE_CHECKPOINT_PATH = (Join-Path $SourcePackage 'pretrain\fcpe.pt')
+    VC_CREPE_TINY_CHECKPOINT_PATH = (Join-Path $SourcePackage 'pretrain\crepe_tiny.pth')
+    VC_CREPE_FULL_CHECKPOINT_PATH = (Join-Path $SourcePackage 'pretrain\crepe_full.pth')
+}
+foreach ($entry in $optionalAssets.GetEnumerator()) {
+    if ([string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable($entry.Key)) -and (Test-Path -LiteralPath $entry.Value -PathType Leaf)) {
+        $variables[$entry.Key] = (Resolve-Path -LiteralPath $entry.Value).Path
+    }
+}
+$portaudio = Join-Path $SourcePackage '_internal\_sounddevice_data\portaudio-binaries\libportaudio64bit-asio.dll'
+if (!$UseCpal -and [string]::IsNullOrEmpty($env:VC_PORTAUDIO_PATH) -and (Test-Path -LiteralPath $portaudio -PathType Leaf)) {
+    $variables['VC_PORTAUDIO_PATH'] = (Resolve-Path -LiteralPath $portaudio).Path
 }
 try {
     foreach ($key in $variables.Keys) {

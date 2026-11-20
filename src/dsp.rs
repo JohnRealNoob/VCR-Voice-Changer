@@ -115,6 +115,22 @@ impl Aligner {
         self.previous.fill(0.0);
     }
 
+    pub fn fade_out(&mut self, block: usize) -> Vec<f32> {
+        let mut output = vec![0.0; block];
+        if self.previous.iter().any(|&sample| sample != 0.0) {
+            let len = self.previous.len().min(block);
+            for ((out, &previous), &fade) in output[..len]
+                .iter_mut()
+                .zip(&self.previous[..len])
+                .zip(&self.fade[..len])
+            {
+                *out = previous * (1.0 - fade);
+            }
+            self.previous.fill(0.0);
+        }
+        output
+    }
+
     pub fn align(&mut self, audio: &mut [f32], block: usize) -> Option<Vec<f32>> {
         let overlap = self.previous.len();
         let max_offset = audio.len().checked_sub(block.checked_add(overlap)?)?;
@@ -174,6 +190,18 @@ mod tests {
             aligner.align(&mut [0., 2., 1., -1., 4., 5., 6.], 3),
             Some(vec![2., 1., -1.])
         );
+    }
+
+    #[test]
+    fn fade_out_decays_previous_tail_and_clears_state() {
+        let mut aligner = Aligner::new(3, 2);
+        aligner.align(&mut [0., 0., 0., 1., 1., 1.], 3).unwrap();
+        let faded = aligner.fade_out(4);
+        assert!((faded[0] - 1.0).abs() < 1e-6);
+        assert!((faded[1] - 0.5).abs() < 1e-6);
+        assert!(faded[2].abs() < 1e-6);
+        assert_eq!(faded[3], 0.0);
+        assert_eq!(aligner.fade_out(4), vec![0.0; 4]);
     }
 
     #[test]

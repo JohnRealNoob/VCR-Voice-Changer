@@ -1449,6 +1449,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -3569,6 +3571,7 @@ dependencies = [
  "cpal",
  "eframe",
  "half",
+ "image",
  "libloading 0.9.1",
  "nom",
  "ort",

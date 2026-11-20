@@ -312,6 +312,36 @@ impl Engine {
         self.source = None;
     }
 
+    pub fn reset_settings(&mut self) -> Result<()> {
+        ensure!(
+            !self.local && !self.browser_busy(Instant::now()),
+            "Stop conversion before resetting settings"
+        );
+        self.unload();
+        self.settings = ConversionSettings::default();
+        self.pass_through = false;
+        self.input_rate = 48_000;
+        self.output_rate = 48_000;
+        self.chunk_size = if matches!(self.backend, Backend::Cuda(_)) {
+            96
+        } else {
+            192
+        };
+        self.use_onnx = false;
+        self.pitch_detector = None;
+        self.force_fp32 = false;
+        self.disable_jit = false;
+        let input_devices = std::mem::take(&mut self.server_audio.input_devices);
+        let output_devices = std::mem::take(&mut self.server_audio.output_devices);
+        self.server_audio = crate::audio::ServerAudio {
+            input_devices,
+            output_devices,
+            ..Default::default()
+        };
+        self.stored_settings.clear();
+        self.save_settings()
+    }
+
     pub fn apply_defaults(&mut self, slot: &Slot) {
         for (key, field) in [
             ("tran", "defaultTune"),
@@ -497,15 +527,15 @@ impl Engine {
             }
             "inputSampleRate" => self.input_rate = bounded(value, 8_000_u32, 192_000)?,
             "outputSampleRate" => self.output_rate = bounded(value, 8_000_u32, 192_000)?,
-            "serverReadChunkSize" => self.chunk_size = bounded(value, 1_u32, 768)?,
-            "tran" => self.settings.transpose = bounded(value, -48_i32, 48)?,
+            "serverReadChunkSize" => self.chunk_size = bounded(value, 1_u32, 1024)?,
+            "tran" => self.settings.transpose = bounded(value, -50_i32, 50)?,
             "dstId" => self.settings.speaker = bounded(value, 0_i64, i64::MAX)?,
             "formantShift" => self.settings.formant = bounded(value, -24.0, 24.0)?,
             "indexRatio" => self.settings.index_ratio = bounded(value, 0.0, 1.0)?,
             "protect" => self.settings.protect = bounded(value, 0.0, 0.5)?,
             "silentThreshold" => self.settings.silence_db = bounded(value, -120.0, 0.0)?,
             "crossFadeOverlapSize" => self.settings.overlap_seconds = bounded(value, 0.0, 0.25)?,
-            "extraConvertSize" => self.settings.context_seconds = bounded(value, 0.0, 3.0)?,
+            "extraConvertSize" => self.settings.context_seconds = bounded(value, 0.0, 5.0)?,
             "useONNX" => self.use_onnx = flag(value)?,
             "forceFp32" => self.force_fp32 = flag(value)?,
             "disableJit" => self.disable_jit = flag(value)?,
@@ -572,7 +602,7 @@ impl Engine {
     }
 }
 
-fn startup_pitch_name() -> &'static str {
+pub fn startup_pitch_name() -> &'static str {
     let Some(path) = std::env::var_os("VC_PITCH_PATH").filter(|value| !value.is_empty()) else {
         return "rmvpe_onnx";
     };
@@ -669,6 +699,37 @@ mod tests {
                 Some("Speakers")
             );
             assert_eq!(restored.server_audio.monitor_name, None);
+            Ok(())
+        })();
+        std::fs::remove_dir_all(&dir).ok();
+        result
+    }
+
+    #[test]
+    fn supports_upstream_setting_bounds_and_reset() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("vc-rust-reset-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir)?;
+        let result = (|| {
+            let mut engine = Engine {
+                model_root: dir.join("models"),
+                settings_path: dir.join("stored_setting.json"),
+                ..Engine::default()
+            };
+            engine.update("serverReadChunkSize", "1024")?;
+            engine.update("tran", "-50")?;
+            engine.update("extraConvertSize", "5.0")?;
+            assert_eq!(engine.chunk_size, 1024);
+            assert_eq!(engine.settings.transpose, -50);
+            assert!((engine.settings.context_seconds - 5.0).abs() < 1e-6);
+            assert!(engine.update("serverReadChunkSize", "1025").is_err());
+            assert!(engine.update("tran", "51").is_err());
+            assert!(engine.update("extraConvertSize", "5.1").is_err());
+
+            engine.reset_settings()?;
+            assert_eq!(engine.chunk_size, 192);
+            assert_eq!(engine.settings.transpose, 0);
+            assert!(engine.settings.silence_front);
+            assert!(engine.settings_path.is_file());
             Ok(())
         })();
         std::fs::remove_dir_all(&dir).ok();

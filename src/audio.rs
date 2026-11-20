@@ -1,8 +1,7 @@
 use std::{
-    collections::VecDeque,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -20,26 +19,150 @@ use serde_json::{Value, json};
 
 use crate::engine::{SharedEngine, Source, Stats, bounded, flag};
 
+const UNDERRUN_FADE_SAMPLES: u16 = 128;
+
 #[derive(Default)]
 pub struct Meter {
     pub volume: f32,
     pub processing_seconds: f64,
     pub block_seconds: f64,
+    pub buffer_seconds: f64,
+    pub sequence: u64,
     pub error: Option<String>,
 }
 
-struct Capture {
-    pending: Mutex<PendingCapture>,
-    ready: Condvar,
-    block: usize,
-    missed_callback: AtomicBool,
+struct SpscRing {
+    buffer: Box<[AtomicU32]>,
+    mask: usize,
+    head: AtomicUsize,
+    tail: AtomicUsize,
 }
 
-struct PendingCapture {
-    samples: VecDeque<f32>,
-    gap: bool,
+impl SpscRing {
+    fn new(min_capacity: usize) -> Self {
+        let slots = min_capacity.max(2).next_power_of_two();
+        let buffer = (0..slots)
+            .map(|_| AtomicU32::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            buffer,
+            mask: slots - 1,
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        self.buffer.len()
+    }
+
+    fn len(&self) -> usize {
+        let head = self.head.load(Ordering::Acquire);
+        let tail = self.tail.load(Ordering::Acquire);
+        head.wrapping_sub(tail)
+    }
+
+    fn free(&self) -> usize {
+        self.capacity().saturating_sub(self.len())
+    }
+
+    fn push_slice(&self, samples: &[f32]) -> usize {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        let used = head.wrapping_sub(tail);
+        let free = self.capacity().saturating_sub(used);
+        let count = samples.len().min(free);
+        for (i, &sample) in samples[..count].iter().enumerate() {
+            self.buffer[head.wrapping_add(i) & self.mask]
+                .store(sample.to_bits(), Ordering::Relaxed);
+        }
+        if count > 0 {
+            self.head.store(head.wrapping_add(count), Ordering::Release);
+        }
+        count
+    }
+
+    fn push_zeros(&self, count: usize) -> usize {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        let used = head.wrapping_sub(tail);
+        let free = self.capacity().saturating_sub(used);
+        let count = count.min(free);
+        for i in 0..count {
+            self.buffer[head.wrapping_add(i) & self.mask].store(0, Ordering::Relaxed);
+        }
+        if count > 0 {
+            self.head.store(head.wrapping_add(count), Ordering::Release);
+        }
+        count
+    }
+
+    fn pop_sample(&self) -> Option<f32> {
+        let head = self.head.load(Ordering::Acquire);
+        let tail = self.tail.load(Ordering::Relaxed);
+        if head == tail {
+            return None;
+        }
+        let sample = f32::from_bits(self.buffer[tail & self.mask].load(Ordering::Relaxed));
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        Some(sample)
+    }
+
+    fn pop_into(&self, output: &mut Vec<f32>, count: usize) -> usize {
+        let head = self.head.load(Ordering::Acquire);
+        let tail = self.tail.load(Ordering::Relaxed);
+        let avail = head.wrapping_sub(tail);
+        let count = count.min(avail);
+        for i in 0..count {
+            let bits = self.buffer[tail.wrapping_add(i) & self.mask].load(Ordering::Relaxed);
+            output.push(f32::from_bits(bits));
+        }
+        if count > 0 {
+            self.tail.store(tail.wrapping_add(count), Ordering::Release);
+        }
+        count
+    }
+
+    fn skip(&self, count: usize) -> usize {
+        let head = self.head.load(Ordering::Acquire);
+        let tail = self.tail.load(Ordering::Relaxed);
+        let avail = head.wrapping_sub(tail);
+        let count = count.min(avail);
+        if count > 0 {
+            self.tail.store(tail.wrapping_add(count), Ordering::Release);
+        }
+        count
+    }
+
+    fn clear_consumer(&self) {
+        let head = self.head.load(Ordering::Acquire);
+        self.tail.store(head, Ordering::Release);
+    }
 }
-type Playback = Arc<Mutex<VecDeque<f32>>>;
+
+struct Capture {
+    ring: SpscRing,
+    wake_lock: Mutex<()>,
+    ready: Condvar,
+    block: usize,
+    overflowed: AtomicBool,
+}
+
+struct Playback {
+    ring: SpscRing,
+    underran: AtomicBool,
+    had_audio: AtomicBool,
+    cushion: usize,
+    limit: usize,
+}
+
+#[derive(Default)]
+struct OutputFadeState {
+    last: f32,
+    ramp: u16,
+    in_underrun: bool,
+}
 
 pub fn devices(input: bool) -> Result<Vec<(String, Device)>> {
     let host = cpal::default_host();
@@ -572,6 +695,7 @@ impl LiveAudio {
             |capture, playback, monitor_queue, _| {
                 let capture = capture.clone();
                 let playback = playback.clone();
+                let mut main_fade = OutputFadeState::default();
                 let duplex = api.open(
                     Some(input),
                     output,
@@ -583,7 +707,7 @@ impl LiveAudio {
                     },
                     move |input, input_channels, output, output_channels| {
                         queue_input(&capture, input, input_channels);
-                        queue_output(&playback, output, output_channels);
+                        queue_output(&playback, &mut main_fade, output, output_channels);
                     },
                 )?;
                 let mut streams = vec![LiveStream::PortAudio(Box::new(duplex))];
@@ -591,6 +715,7 @@ impl LiveAudio {
                     monitor.zip(monitor_queue).zip(monitor_rate)
                 {
                     let queue = queue.clone();
+                    let mut monitor_fade = OutputFadeState::default();
                     let stream = api.open(
                         None,
                         monitor,
@@ -600,7 +725,9 @@ impl LiveAudio {
                             input_channel: -1,
                             output_channel: -1,
                         },
-                        move |_, _, output, channels| queue_output(&queue, output, channels),
+                        move |_, _, output, channels| {
+                            queue_output(&queue, &mut monitor_fade, output, channels);
+                        },
                     )?;
                     streams.push(LiveStream::PortAudio(Box::new(stream)));
                 }
@@ -616,8 +743,8 @@ impl LiveAudio {
         rates: (u32, u32, Option<u32>),
         open: impl FnOnce(
             &Arc<Capture>,
-            &Playback,
-            Option<&Playback>,
+            &Arc<Playback>,
+            Option<&Arc<Playback>>,
             &Arc<Mutex<Meter>>,
         ) -> Result<Vec<LiveStream>>,
     ) -> Result<Self> {
@@ -641,32 +768,31 @@ impl LiveAudio {
         };
         let mut guard = LocalGuard(Some(engine.clone()));
         let capture = Arc::new(Capture {
-            pending: Mutex::new(PendingCapture {
-                samples: VecDeque::with_capacity(block * 2),
-                gap: false,
-            }),
+            ring: SpscRing::new((block * 8).max(8192)),
+            wake_lock: Mutex::new(()),
             ready: Condvar::new(),
             block,
-            missed_callback: AtomicBool::new(false),
+            overflowed: AtomicBool::new(false),
         });
-        let limit = (block * output_rate as usize).div_ceil(input_rate as usize) * 3;
-        let playback = Arc::new(Mutex::new(VecDeque::with_capacity(limit)));
+        let block_out = (block * output_rate as usize)
+            .div_ceil(input_rate as usize)
+            .max(1);
+        let playback = Arc::new(Playback::new(block_out, output_rate));
         let monitor = monitor_rate.map(|rate| {
-            let limit = (block * rate as usize).div_ceil(input_rate as usize) * 3;
-            (
-                Arc::new(Mutex::new(VecDeque::with_capacity(limit))),
-                rate,
-                limit,
-            )
+            let monitor_block = (block * rate as usize)
+                .div_ceil(input_rate as usize)
+                .max(1);
+            (Arc::new(Playback::new(monitor_block, rate)), rate)
         });
         let meter = Arc::new(Mutex::new(Meter {
             block_seconds: block as f64 / f64::from(input_rate),
+            buffer_seconds: playback.cushion as f64 / f64::from(output_rate),
             ..Meter::default()
         }));
         let streams = open(
             &capture,
             &playback,
-            monitor.as_ref().map(|(queue, _, _)| queue),
+            monitor.as_ref().map(|(queue, _)| queue),
             &meter,
         )?;
         for stream in &streams {
@@ -682,24 +808,39 @@ impl LiveAudio {
                 .name("voice-conversion".into())
                 .spawn(move || {
                     let mut audio = Vec::with_capacity(block);
+                    let mut needs_preroll = true;
+                    let mut monitor_needs_preroll = true;
+                    let mut pending_discontinuity = false;
                     while !stop.load(Ordering::Acquire) {
-                        let input = capture.pending.lock().unwrap();
-                        let mut input = capture
-                            .ready
-                            .wait_while(input, |pending| {
-                                pending.samples.len() < block && !stop.load(Ordering::Acquire)
-                            })
-                            .unwrap();
+                        {
+                            let mut guard = capture.wake_lock.lock().unwrap();
+                            while capture.ring.len() < block && !stop.load(Ordering::Acquire) {
+                                let (next, _) = capture
+                                    .ready
+                                    .wait_timeout(guard, Duration::from_millis(5))
+                                    .unwrap();
+                                guard = next;
+                            }
+                        }
                         if stop.load(Ordering::Acquire) {
                             break;
                         }
-                        let skipped = take_recent_block(&mut input.samples, &mut audio, block);
-                        let discontinuity = std::mem::take(&mut input.gap) || skipped;
-                        drop(input);
+                        if capture.overflowed.swap(false, Ordering::AcqRel) {
+                            capture.ring.clear_consumer();
+                            pending_discontinuity = true;
+                            continue;
+                        }
+                        if capture.ring.len() < block {
+                            continue;
+                        }
+                        let skipped = take_recent_block(&capture.ring, &mut audio, block);
+                        let discontinuity = std::mem::take(&mut pending_discontinuity) || skipped;
 
                         let mut state = engine.lock().unwrap();
                         if discontinuity {
                             state.reset_stream();
+                            needs_preroll = true;
+                            monitor_needs_preroll = true;
                         }
                         let gains = if use_live_gains {
                             &state.server_audio
@@ -718,15 +859,14 @@ impl LiveAudio {
                         drop(state);
                         match result {
                             Ok(result) => {
-                                enqueue(&playback, &result.samples, gain, limit, discontinuity);
-                                if let Some((queue, rate, limit)) = &monitor {
+                                enqueue(&playback, &result.samples, gain, &mut needs_preroll);
+                                if let Some((queue, rate)) = &monitor {
                                     if output_rate == *rate {
                                         enqueue(
                                             queue,
                                             &result.samples,
                                             monitor_gain,
-                                            *limit,
-                                            discontinuity,
+                                            &mut monitor_needs_preroll,
                                         );
                                     } else {
                                         let monitor = crate::dsp::resample(
@@ -738,14 +878,14 @@ impl LiveAudio {
                                             queue,
                                             &monitor,
                                             monitor_gain,
-                                            *limit,
-                                            discontinuity,
+                                            &mut monitor_needs_preroll,
                                         );
                                     }
                                 }
                                 let mut meter = meter.lock().unwrap();
                                 meter.volume = result.volume;
                                 meter.processing_seconds = result.performance[1];
+                                meter.sequence = meter.sequence.wrapping_add(1);
                             }
                             Err((_, message)) => {
                                 meter.lock().unwrap().error = Some(message);
@@ -771,7 +911,7 @@ impl Drop for LiveAudio {
     fn drop(&mut self) {
         self.streams.clear();
         {
-            let _input = self.capture.pending.lock().unwrap();
+            let _wake = self.capture.wake_lock.lock().unwrap();
             self.stop.store(true, Ordering::Release);
         }
         self.capture.ready.notify_one();
@@ -779,6 +919,27 @@ impl Drop for LiveAudio {
             let _ = worker.join();
         }
         let _ = self.engine.lock().unwrap().set_local(false);
+    }
+}
+
+fn playback_cushion(block_out: usize, output_rate: u32) -> usize {
+    let rate = output_rate as usize;
+    let min = (rate / 25).min(block_out);
+    let max = (rate / 4).min(block_out);
+    (block_out / 2).clamp(min, max)
+}
+
+impl Playback {
+    fn new(block_out: usize, output_rate: u32) -> Self {
+        let cushion = playback_cushion(block_out, output_rate);
+        let limit = block_out * 2 + cushion;
+        Self {
+            ring: SpscRing::new((limit + block_out).max(4096)),
+            underran: AtomicBool::new(false),
+            had_audio: AtomicBool::new(false),
+            cushion,
+            limit,
+        }
     }
 }
 
@@ -811,7 +972,7 @@ fn stream_format(device: &Device, input: bool, rate: u32) -> Result<SupportedStr
 fn playback_stream(
     device: &Device,
     format: &SupportedStreamConfig,
-    playback: &Playback,
+    playback: &Arc<Playback>,
     meter: &Arc<Mutex<Meter>>,
 ) -> Result<Stream> {
     let config = format.config();
@@ -824,20 +985,35 @@ fn playback_stream(
     }
 }
 
-fn enqueue(playback: &Playback, samples: &[f32], gain: f32, limit: usize, discontinuity: bool) {
-    let mut queue = playback.lock().unwrap();
-    if discontinuity {
-        queue.clear();
+fn enqueue(playback: &Playback, samples: &[f32], gain: f32, needs_preroll: &mut bool) {
+    let avail = playback.ring.len();
+    let preroll = if *needs_preroll || playback.underran.swap(false, Ordering::AcqRel) {
+        *needs_preroll = false;
+        playback.cushion.saturating_sub(avail)
+    } else {
+        0
+    };
+    let free = playback.ring.free();
+    let max_total = playback.limit.saturating_sub(avail).min(free);
+    let preroll = preroll.min(max_total);
+    if preroll > 0 {
+        playback.ring.push_zeros(preroll);
     }
-    let head = samples.len().saturating_sub(limit);
-    let samples = &samples[head..];
-    let excess = (queue.len() + samples.len()).saturating_sub(limit);
-    queue.drain(..excess);
-    queue.extend(
-        samples
-            .iter()
-            .map(|sample| (sample * gain).clamp(-1.0, 1.0)),
-    );
+    let remaining_budget = max_total.saturating_sub(preroll);
+    let start = samples.len().saturating_sub(remaining_budget);
+    let mut batch = [0.0_f32; 256];
+    let mut i = start;
+    while i < samples.len() {
+        let count = (samples.len() - i).min(batch.len());
+        for (dst, &src) in batch[..count].iter_mut().zip(&samples[i..i + count]) {
+            *dst = (src * gain).clamp(-1.0, 1.0);
+        }
+        let pushed = playback.ring.push_slice(&batch[..count]);
+        if pushed < count {
+            break;
+        }
+        i += count;
+    }
 }
 
 fn open_input<T>(
@@ -868,7 +1044,7 @@ where
 fn open_output<T>(
     device: &Device,
     config: &StreamConfig,
-    playback: &Playback,
+    playback: &Arc<Playback>,
     meter: &Arc<Mutex<Meter>>,
 ) -> Result<Stream>
 where
@@ -877,11 +1053,12 @@ where
     let playback = playback.clone();
     let meter = meter.clone();
     let channels = usize::from(config.channels);
+    let mut fade = OutputFadeState::default();
     device
         .build_output_stream(
             config,
             move |data: &mut [T], _| {
-                queue_output(&playback, data, channels);
+                queue_output(&playback, &mut fade, data, channels);
             },
             move |error| meter.lock().unwrap().error = Some(error.to_string()),
             None,
@@ -896,55 +1073,87 @@ where
     if channels == 0 || data.is_empty() {
         return;
     }
-    if let Ok(mut pending) = capture.pending.try_lock() {
-        if capture.missed_callback.swap(false, Ordering::AcqRel) {
-            pending.samples.clear();
-            pending.gap = true;
+    let was_ready = capture.ring.len() >= capture.block;
+    let mut dropped = false;
+    let mut batch = [0.0_f32; 256];
+    let mut count = 0;
+    for frame in data.chunks_exact(channels) {
+        let mono = frame
+            .iter()
+            .map(|sample| sample.to_sample::<f32>())
+            .sum::<f32>()
+            / channels as f32;
+        batch[count] = if mono.is_finite() { mono } else { 0.0 };
+        count += 1;
+        if count == batch.len() {
+            if capture.ring.push_slice(&batch[..count]) < count {
+                dropped = true;
+            }
+            count = 0;
         }
-        let was_ready = pending.samples.len() >= capture.block;
-        let frames = data.len() / channels;
-        let excess = (pending.samples.len() + frames).saturating_sub(capture.block * 2);
-        if excess != 0 {
-            pending.gap = true;
-        }
-        let queue = &mut pending.samples;
-        let discard = excess.min(queue.len());
-        queue.drain(..discard);
-        for frame in data.chunks_exact(channels).skip(excess - discard) {
-            let mono = frame
-                .iter()
-                .map(|sample| sample.to_sample::<f32>())
-                .sum::<f32>()
-                / channels as f32;
-            queue.push_back(if mono.is_finite() { mono } else { 0.0 });
-        }
-        if !was_ready && queue.len() >= capture.block {
-            capture.ready.notify_one();
-        }
-    } else {
-        capture.missed_callback.store(true, Ordering::Release);
+    }
+    if count > 0 && capture.ring.push_slice(&batch[..count]) < count {
+        dropped = true;
+    }
+    if dropped {
+        capture.overflowed.store(true, Ordering::Release);
+    }
+    if !was_ready && capture.ring.len() >= capture.block {
+        capture.ready.notify_one();
     }
 }
 
-fn take_recent_block(input: &mut VecDeque<f32>, output: &mut Vec<f32>, block: usize) -> bool {
-    let skip = (input.len() / block - 1) * block;
-    input.drain(..skip);
+fn take_recent_block(ring: &SpscRing, output: &mut Vec<f32>, block: usize) -> bool {
+    let avail = ring.len();
+    let skip = (avail / block - 1) * block;
+    if skip > 0 {
+        ring.skip(skip);
+    }
     output.clear();
-    output.extend(input.drain(..block));
+    ring.pop_into(output, block);
     skip != 0
 }
 
-fn queue_output<T: Sample + FromSample<f32>>(playback: &Playback, data: &mut [T], channels: usize) {
+fn queue_output<T: Sample + FromSample<f32>>(
+    playback: &Playback,
+    fade: &mut OutputFadeState,
+    data: &mut [T],
+    channels: usize,
+) {
     if channels == 0 || data.is_empty() {
         return;
     }
-    let Ok(mut queue) = playback.try_lock() else {
-        data.fill(T::EQUILIBRIUM);
-        return;
-    };
     for frame in data.chunks_mut(channels) {
-        let sample = queue.pop_front().map_or(T::EQUILIBRIUM, T::from_sample);
-        frame.fill(sample);
+        let value = if let Some(mut sample) = playback.ring.pop_sample() {
+            playback.had_audio.store(true, Ordering::Relaxed);
+            if fade.in_underrun {
+                fade.in_underrun = false;
+                fade.ramp = 1;
+            }
+            if fade.ramp > 0 {
+                let gain = f32::from(fade.ramp) / f32::from(UNDERRUN_FADE_SAMPLES);
+                sample *= gain;
+                if fade.ramp >= UNDERRUN_FADE_SAMPLES {
+                    fade.ramp = 0;
+                } else {
+                    fade.ramp += 1;
+                }
+            }
+            fade.last = sample;
+            sample
+        } else {
+            if playback.had_audio.swap(false, Ordering::Relaxed) {
+                playback.underran.store(true, Ordering::Release);
+            }
+            fade.in_underrun = true;
+            fade.ramp = 0;
+            fade.last *= 0.96;
+            if fade.last.abs() < 1e-6 {
+                fade.last = 0.0;
+            }
+            fade.last
+        };
+        frame.fill(T::from_sample(value));
     }
 }
 
@@ -954,35 +1163,82 @@ mod tests {
 
     #[test]
     fn capture_keeps_the_newest_complete_block_and_partial_tail() {
-        let mut input = VecDeque::from([0., 1., 2., 3., 4., 5., 6.]);
+        let ring = SpscRing::new(16);
+        assert_eq!(ring.push_slice(&[0., 1., 2., 3., 4., 5., 6.]), 7);
         let mut output = Vec::new();
-        assert!(take_recent_block(&mut input, &mut output, 3));
+        assert!(take_recent_block(&ring, &mut output, 3));
         assert_eq!(output, [3., 4., 5.]);
-        assert_eq!(input, [6.]);
-        input.extend([7., 8.]);
-        assert!(!take_recent_block(&mut input, &mut output, 3));
+        assert_eq!(ring.len(), 1);
+        assert_eq!(ring.push_slice(&[7., 8.]), 2);
+        assert!(!take_recent_block(&ring, &mut output, 3));
         assert_eq!(output, [6., 7., 8.]);
-        assert!(input.is_empty());
+        assert_eq!(ring.len(), 0);
     }
 
     #[test]
-    fn missed_callback_discards_pre_gap_samples() {
+    fn ring_overflow_sets_flag_and_resets_cleanly() {
         let capture = Capture {
-            pending: Mutex::new(PendingCapture {
-                samples: VecDeque::from([0.1, 0.2]),
-                gap: false,
-            }),
+            ring: SpscRing::new(4),
+            wake_lock: Mutex::new(()),
             ready: Condvar::new(),
             block: 2,
-            missed_callback: AtomicBool::new(false),
+            overflowed: AtomicBool::new(false),
         };
-        let lock = capture.pending.lock().unwrap();
-        queue_input(&capture, &[0.3_f32], 1);
-        drop(lock);
-        queue_input(&capture, &[0.4_f32, 0.5], 1);
-        let pending = capture.pending.lock().unwrap();
-        assert!(pending.gap);
-        assert_eq!(pending.samples, [0.4, 0.5]);
+        assert_eq!(capture.ring.capacity(), 4);
+        queue_input(&capture, &[0.1_f32, 0.2, 0.3], 1);
+        assert!(!capture.overflowed.load(Ordering::Acquire));
+        queue_input(&capture, &[0.4_f32, 0.5, 0.6], 1);
+        assert!(capture.overflowed.swap(false, Ordering::AcqRel));
+        capture.ring.clear_consumer();
+        assert_eq!(capture.ring.len(), 0);
+        queue_input(&capture, &[0.7_f32, 0.8], 1);
+        let mut output = Vec::new();
+        assert!(!take_recent_block(&capture.ring, &mut output, 2));
+        assert_eq!(output, [0.7, 0.8]);
+    }
+
+    #[test]
+    fn playback_preroll_cushion_prevents_underruns_across_jitter() {
+        let block = 12_288;
+        let rate = 48_000;
+        let playback = Playback::new(block, rate);
+        assert_eq!(playback.cushion, 6_144);
+        let mut fade = OutputFadeState::default();
+        let mut needs_preroll = true;
+
+        let block1 = vec![0.25_f32; block];
+        enqueue(&playback, &block1, 1.0, &mut needs_preroll);
+        assert!(!needs_preroll);
+
+        let mut played = vec![0.0_f32; block + 2_000];
+        queue_output(&playback, &mut fade, &mut played, 1);
+        assert!(!playback.underran.load(Ordering::Acquire));
+        assert!(played[..playback.cushion].iter().all(|&s| s == 0.0));
+        assert!((played[playback.cushion + 200] - 0.25).abs() < 1e-6);
+
+        let block2 = vec![0.5_f32; block];
+        enqueue(&playback, &block2, 1.0, &mut needs_preroll);
+        let mut played2 = vec![0.0_f32; block];
+        queue_output(&playback, &mut fade, &mut played2, 1);
+        assert!(!playback.underran.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn underrun_decays_smoothly_instead_of_snapping_to_zero() {
+        let playback = Playback::new(1024, 48_000);
+        let mut fade = OutputFadeState::default();
+        playback.ring.push_slice(&[0.8; 4]);
+        let mut out = vec![0.0_f32; 16];
+        queue_output(&playback, &mut fade, &mut out, 1);
+        assert!(playback.underran.load(Ordering::Acquire));
+        assert!(out[4] > 0.7 && out[4] < 0.8);
+        assert!(out[5] < out[4] && out[15] < out[5]);
+
+        playback.ring.push_slice(&[0.8; 16]);
+        let mut resumed = vec![0.0_f32; 16];
+        queue_output(&playback, &mut fade, &mut resumed, 1);
+        assert!(resumed[0] < 0.05);
+        assert!(resumed[15] > resumed[0]);
     }
 
     #[test]

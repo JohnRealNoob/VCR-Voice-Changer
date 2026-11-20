@@ -30,6 +30,7 @@ serde_urlencoded = "0.7"
 tokio-util = { version = "0.7", features = ["io"] }
 ureq = { version = "3", features = ["json"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [target."cfg(windows)".dependencies]
 libloading = "0.9"
