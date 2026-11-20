@@ -2,20 +2,20 @@
 
 VC-RUST is a native desktop port of the Voice Changer checkout at source revision 2d71b8e78c57a2895dd1e2460f93ebc851b22873. The desktop app and loopback server share the same RVC conversion pipeline. The executable runs without Python, PyTorch, or Node.js.
 
-## Windows setup
+## Windows NVIDIA setup
 
-Build with Rust 1.96 and the MSVC toolchain. Use a 64-bit ONNX Runtime build that provides API 18 or newer. Choose the CUDA or DirectML distribution when using that backend. You can reuse the inference assets and libraries from the original Windows package.
+Build with Rust 1.96 and the MSVC toolchain. The CUDA launcher uses the inference assets and libraries from the original Windows CUDA package.
 
 ~~~powershell
-$Source = 'C:\Users\nuttj\Projects\voice-changer\dist\windows-cuda\MMVCServerSIO'
-$env:ORT_DYLIB_PATH = Join-Path $Source '_internal\onnxruntime\capi\onnxruntime.dll'
-$env:VC_CONTENTVEC_PATH = Join-Path $Source 'pretrain\content_vec_500.onnx'
-$env:VC_PITCH_PATH = Join-Path $Source 'pretrain\rmvpe.onnx'
-$env:PATH = (Join-Path $Source '_internal\torch\lib') + ';' + $env:PATH
-cargo run --release --locked -- --backend cuda
+cargo build --release --locked
+.\run-cuda.ps1
 ~~~
 
-For CPU, use --backend cpu. For DirectML, point ORT_DYLIB_PATH at a DirectML-enabled build with its companion DLLs available and use --backend directml. Set VC_INFERENCE_THREADS to override the default of up to four CPU workers per session.
+The launcher defaults to FP32 ContentVec and RMVPE. Use `-HalfPrecision` to try the packaged FP16 variants, or `-SourcePackage` for a different Windows CUDA package location. Saved slots can use their own asset paths, and saved inference settings still apply. Pass CLI options as an array with `-AppArguments`. Model and index paths in that array are relative to the VC-RUST directory unless you pass absolute paths. The desktop can also load a voice and index through the file pickers.
+
+On the tested RTX 4080 Laptop GPU, Karu ran within the 256 ms audio block after warm-up. In the desktop, **Chunk size 96** selects that block length. The first CUDA inference took several seconds.
+
+For a manual launch, set ORT_DYLIB_PATH to a 64-bit ONNX Runtime library with API 18 or newer and select `--backend cuda`, `--backend cpu`, or `--backend directml`. Set VC_CONTENTVEC_PATH and VC_PITCH_PATH to the desired ONNX assets and make the runtime's companion DLLs available. Set VC_INFERENCE_THREADS to override the default of up to four CPU workers per session.
 
 If you have ONNX Runtime and need the original pretrained assets, run cargo run --release --locked -- --download-assets. The command verifies each download against the source project's xxHash128 values and stores it under pretrain. VC_CONTENTVEC_PATH and VC_PITCH_PATH can point to another location.
 

@@ -8,13 +8,14 @@ use anyhow::{Context, Result, bail, ensure};
 
 const FILE_LIMIT: u64 = 1 << 30;
 const NEIGHBORS: usize = 8;
+type Distance = fn(&[f32], &[f32]) -> f32;
 
 pub struct Index {
     dimensions: usize,
     centroids: Vec<f32>,
     lists: Vec<Vec<f32>>,
     probes: usize,
-    metric: Metric,
+    distance: Distance,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,7 +76,7 @@ impl Index {
                     centroids: Vec::new(),
                     lists: vec![values],
                     probes: 1,
-                    metric,
+                    distance: metric.distance_function(),
                 }
             }
             b"IxPq" | b"IxSQ" => {
@@ -102,7 +103,7 @@ impl Index {
                     centroids: Vec::new(),
                     lists: vec![values],
                     probes: 1,
-                    metric,
+                    distance: metric.distance_function(),
                 }
             }
             b"IwFl" | b"IwPQ" | b"IwSq" => {
@@ -120,7 +121,7 @@ impl Index {
                     centroids,
                     lists: vectors,
                     probes,
-                    metric,
+                    distance: metric.distance_function(),
                 }
             }
             _ => {
@@ -139,7 +140,7 @@ impl Index {
             for (number, center) in self.centroids.chunks_exact(self.dimensions).enumerate() {
                 retain_nearest(
                     &mut closest_lists,
-                    self.metric.distance(query, center),
+                    (self.distance)(query, center),
                     number,
                     self.probes,
                 );
@@ -150,7 +151,7 @@ impl Index {
             for vector in self.lists[list].chunks_exact(self.dimensions) {
                 retain_nearest(
                     &mut closest,
-                    self.metric.distance(query, vector),
+                    (self.distance)(query, vector),
                     vector,
                     NEIGHBORS,
                 );
@@ -419,11 +420,70 @@ fn sidecar_path(index: &Path, stored: &str) -> Result<PathBuf> {
 }
 
 impl Metric {
+    fn distance_function(self) -> Distance {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx") {
+            return match self {
+                Self::L2 => |a, b| {
+                    // This function is returned only after checking AVX support.
+                    unsafe { avx_distance::<true>(a, b) }
+                },
+                Self::InnerProduct => |a, b| {
+                    // This function is returned only after checking AVX support.
+                    unsafe { avx_distance::<false>(a, b) }
+                },
+            };
+        }
+        match self {
+            Self::L2 => |a, b| Self::L2.distance(a, b),
+            Self::InnerProduct => |a, b| Self::InnerProduct.distance(a, b),
+        }
+    }
+
     fn distance(self, a: &[f32], b: &[f32]) -> f32 {
         match self {
             Self::L2 => a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum(),
             Self::InnerProduct => -a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>(),
         }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn avx_distance<const L2: bool>(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_setzero_ps, _mm256_storeu_ps,
+        _mm256_sub_ps,
+    };
+
+    debug_assert_eq!(a.len(), b.len());
+    let (a, a_tail) = a.as_chunks::<8>();
+    let (b, b_tail) = b.as_chunks::<8>();
+    let mut sum = _mm256_setzero_ps();
+    for (left, right) in a.iter().zip(b) {
+        // Both arrays hold exactly eight elements. Unaligned loads accept any array alignment.
+        let (left, right) = unsafe {
+            (
+                _mm256_loadu_ps(left.as_ptr()),
+                _mm256_loadu_ps(right.as_ptr()),
+            )
+        };
+        let product = if L2 {
+            let delta = _mm256_sub_ps(left, right);
+            _mm256_mul_ps(delta, delta)
+        } else {
+            _mm256_mul_ps(left, right)
+        };
+        sum = _mm256_add_ps(sum, product);
+    }
+    let mut lanes = [0.0; 8];
+    // The destination has exactly eight writable elements.
+    unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), sum) };
+    let sum = lanes.into_iter().sum::<f32>();
+    if L2 {
+        sum + Metric::L2.distance(a_tail, b_tail)
+    } else {
+        -sum + Metric::InnerProduct.distance(a_tail, b_tail)
     }
 }
 
@@ -706,6 +766,21 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dispatched_distances_match_scalar_for_rvc_widths_and_remainders() {
+        for width in [7, 11, 256, 768] {
+            let a: Vec<_> = (0..width).map(|i| (i as f32 * 0.31).sin()).collect();
+            let b: Vec<_> = (0..width)
+                .map(|i| 0.4 * a[i] + (i as f32 * 0.51).cos())
+                .collect();
+            for metric in [Metric::L2, Metric::InnerProduct] {
+                let expected = metric.distance(&a, &b);
+                let actual = metric.distance_function()(&a, &b);
+                assert!((actual - expected).abs() < 1e-5 * expected.abs().max(1.0));
+            }
+        }
+    }
 
     #[test]
     fn decodes_pq_groups_across_byte_boundaries_with_residual() -> Result<()> {

@@ -6,7 +6,10 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use half::f16;
 use ort::{
-    ep::{CUDA, CoreML, DirectML, ExecutionProvider, ROCm, coreml::ComputeUnits},
+    ep::{
+        CUDA, CoreML, DirectML, ExecutionProvider, ROCm, coreml::ComputeUnits,
+        cuda::ConvAlgorithmSearch,
+    },
     session::{Session, SessionInputValue, builder::SessionBuilder},
     value::{DynValue, Tensor, TensorElementType, ValueType},
 };
@@ -126,6 +129,7 @@ impl Backend {
             Self::Cuda(device) => builder
                 .with_execution_providers([CUDA::default()
                     .with_device_id(device)
+                    .with_conv_algorithm_search(ConvAlgorithmSearch::Heuristic)
                     .build()
                     .error_on_failure()])
                 .map_err(|error| anyhow::anyhow!("{error}"))?,
