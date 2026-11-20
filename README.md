@@ -11,13 +11,13 @@ cargo build --release --locked
 .\run-cuda.ps1
 ~~~
 
-The launcher defaults to FP32 ContentVec and RMVPE. Use `-HalfPrecision` to try the packaged FP16 variants, or `-SourcePackage` for a different Windows CUDA package location. Saved slots can use their own asset paths, and saved inference settings still apply. Pass CLI options as an array with `-AppArguments`. Model and index paths in that array are relative to the VC-RUST directory unless you pass absolute paths. The desktop can also load a voice and index through the file pickers.
+The launcher defaults to FP32 ContentVec and uses FCPE for lighter CUDA processing when the asset is available. FCPE and RMVPE can produce different pitch estimates. Use `-PitchDetector RMVPE` to select RMVPE. `-HalfPrecision` selects packaged FP16 ContentVec and, when selected, FP16 RMVPE. Use `-SourcePackage` for a different Windows CUDA package location. Saved slots can use their own asset paths, and saved inference settings still apply. Pass CLI options as an array with `-AppArguments`. Model and index paths in that array are relative to the VC-RUST directory unless you pass absolute paths. The desktop can also load a voice and index through the file pickers.
 
 Packaged Windows builds include the launcher beside the executable. Run it with `-SourcePackage` if the original CUDA package is in another location.
 
-On the tested RTX 4080 Laptop GPU, Karu ran within the 256 ms audio block after warm-up. In the desktop, **Chunk size 96** selects that block length. The first CUDA inference took several seconds.
+New CUDA configurations start at **Chunk size 96**, a 256 ms audio block. Saved chunk sizes still apply. Smaller blocks reduce capture delay and run inference more often. If live processing repeatedly exceeds the audio block duration shown in the desktop, increase the chunk size. The first CUDA inference can take several seconds.
 
-For a manual launch, set ORT_DYLIB_PATH to a 64-bit ONNX Runtime library with API 18 or newer and select `--backend cuda`, `--backend cpu`, or `--backend directml`. Set VC_CONTENTVEC_PATH and VC_PITCH_PATH to the desired ONNX assets and make the runtime's companion DLLs available. Set VC_INFERENCE_THREADS to override the default of up to four CPU workers per session.
+For a manual launch, set ORT_DYLIB_PATH to a 64-bit ONNX Runtime library with API 18 or newer and select `--backend cuda`, `--backend cpu`, or `--backend directml`. Set VC_CONTENTVEC_PATH and VC_PITCH_PATH to the desired ONNX assets and make the runtime's companion DLLs available. CUDA sessions default to two CPU threads with idle spinning disabled and grow their GPU memory arena by the size requested. Set VC_INFERENCE_THREADS to override the thread count. Other backends default to up to four CPU threads per session.
 
 If you have ONNX Runtime and need the original pretrained assets, run cargo run --release --locked -- --download-assets. The command verifies each download against the source project's xxHash128 values and stores it under pretrain. VC_CONTENTVEC_PATH and VC_PITCH_PATH can point to another location.
 
@@ -29,6 +29,8 @@ If you have ONNX Runtime and need the original pretrained assets, run cargo run 
 4. Enable **Record input and output** to write PCM16 WAVs to tmp/in.wav and tmp/out.wav. The WAV sample rates stay fixed for the recording session, even if the live device or client changes rates.
 
 To use the Windows driver modes from the original package, set VC_PORTAUDIO_PATH to its _internal\_sounddevice_data\portaudio-binaries\libportaudio64bit-asio.dll. The desktop then shows the PortAudio device list, WASAPI exclusive mode, and ASIO channel selectors. PortAudio duplex requires a common rate for the microphone and main output. The monitor can use a separate rate. A supported ASIO driver has to be installed for ASIO devices to appear. The default Windows audio path uses CPAL.
+
+Live capture keeps the newest complete block when inference falls behind, then resets conversion history across the gap. PortAudio uses the device's callback buffer size independently of the conversion chunk size.
 
 The pitch picker accepts the original Torch ZIP or SafeTensors checkpoints and the matching ONNX models for CREPE Tiny, CREPE Full, RMVPE, and FCPE. VC_MODEL_DIR and VC_SETTINGS_PATH override model_dir and stored_setting.json. Existing RVC slot directories with params.json can be reused. VC_SAMPLE_MODE selects a source sample preset. Leaving it unset only loads the production catalog.
 

@@ -268,7 +268,7 @@ impl Api {
                 params_in.as_ref().map_or(ptr::null(), ptr::from_ref),
                 &params_out,
                 f64::from(spec.rate),
-                spec.frames.try_into()?,
+                0, // paFramesPerBufferUnspecified lets the host choose its callback size.
                 0,
                 process,
                 ptr::from_mut(state.as_mut()).cast(),
@@ -295,7 +295,6 @@ fn c_text(pointer: *const c_char) -> String {
 
 pub struct StreamOptions {
     pub rate: u32,
-    pub frames: usize,
     pub exclusive: bool,
     pub input_channel: i32,
     pub output_channel: i32,

@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use half::f16;
 use ort::{
     ep::{
-        CUDA, CoreML, DirectML, ExecutionProvider, ROCm, coreml::ComputeUnits,
+        ArenaExtendStrategy, CUDA, CoreML, DirectML, ExecutionProvider, ROCm, coreml::ComputeUnits,
         cuda::ConvAlgorithmSearch,
     },
     session::{Session, SessionInputValue, builder::SessionBuilder},
@@ -115,7 +115,7 @@ impl Backend {
             Ok(value) => value
                 .parse::<usize>()
                 .context("Invalid VC_INFERENCE_THREADS value")?,
-            Err(_) => available.min(4),
+            Err(_) => available.min(if matches!(self, Self::Cuda(_)) { 2 } else { 4 }),
         };
         ensure!(
             (1..=64).contains(&threads),
@@ -124,12 +124,18 @@ impl Backend {
         let mut builder = Session::builder()?
             .with_intra_threads(threads)
             .map_err(|error| anyhow::anyhow!("{error}"))?;
+        if matches!(self, Self::Cuda(_)) {
+            builder = builder
+                .with_intra_op_spinning(false)
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+        }
         builder = match self {
             Self::Cpu => builder,
             Self::Cuda(device) => builder
                 .with_execution_providers([CUDA::default()
                     .with_device_id(device)
                     .with_conv_algorithm_search(ConvAlgorithmSearch::Heuristic)
+                    .with_arena_extend_strategy(ArenaExtendStrategy::SameAsRequested)
                     .build()
                     .error_on_failure()])
                 .map_err(|error| anyhow::anyhow!("{error}"))?,

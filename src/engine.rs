@@ -195,6 +195,15 @@ pub enum Stats {
 }
 
 impl Engine {
+    pub fn set_startup_backend(&mut self, backend: Backend) {
+        self.backend = backend;
+        if matches!(backend, Backend::Cuda(_))
+            && !self.stored_settings.contains_key("serverReadChunkSize")
+        {
+            self.chunk_size = 96;
+        }
+    }
+
     pub fn restore(&mut self) -> Option<u32> {
         self.slots = Slot::read_all(&self.model_root);
         let file = std::fs::File::open(&self.settings_path).ok()?;
@@ -207,12 +216,12 @@ impl Engine {
             ) {
                 continue;
             }
-            let _ = self.update(
-                key,
-                &value
-                    .as_str()
-                    .map_or_else(|| value.to_string(), str::to_owned),
-            );
+            let value = value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned);
+            if self.update(key, &value).is_err() && key == "serverReadChunkSize" {
+                self.stored_settings.remove(key);
+            }
         }
         let driver = saved["audioDriver"].as_str().unwrap_or("portaudio");
         if driver != crate::audio::driver_name() {
@@ -344,6 +353,10 @@ impl Engine {
 
     pub fn ready(&self) -> bool {
         self.pass_through || self.model.is_some()
+    }
+
+    pub fn reset_stream(&mut self) {
+        self.source = None;
     }
 
     fn browser_busy(&self, now: Instant) -> bool {
@@ -504,7 +517,7 @@ impl Engine {
             "gpus": self.gpus,
             "gpu": self.backend.gpu(), "backend": self.backend.name(),
             "forceFp32": u8::from(self.force_fp32), "disableJit": u8::from(self.disable_jit),
-            "f0Detector": self.pitch_detector.as_deref().or_else(|| self.model.as_ref().and_then(Model::pitch_name)).unwrap_or("rmvpe_onnx"),
+            "f0Detector": self.pitch_detector.as_deref().or_else(|| self.model.as_ref().and_then(Model::pitch_name)).unwrap_or_else(|| startup_pitch_name()),
             "voiceChangerParams": {"model_dir": "/model_dir"},
             "tran": self.settings.transpose, "dstId": self.settings.speaker,
             "formantShift": self.settings.formant, "silentThreshold": self.settings.silence_db,
@@ -534,6 +547,18 @@ impl Engine {
             None
         };
         Ok(())
+    }
+}
+
+fn startup_pitch_name() -> &'static str {
+    if std::env::var_os("VC_PITCH_PATH").is_some_and(|path| {
+        std::path::Path::new(&path)
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("fcpe.onnx"))
+    }) {
+        "fcpe_onnx"
+    } else {
+        "rmvpe_onnx"
     }
 }
 

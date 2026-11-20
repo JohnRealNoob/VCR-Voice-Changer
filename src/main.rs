@@ -113,7 +113,7 @@ fn main() -> anyhow::Result<()> {
     let mut state = engine::Engine::default();
     let selection = state.restore();
     let backend = backend.unwrap_or(state.backend);
-    state.backend = backend;
+    state.set_startup_backend(backend);
     let cli_model = !paths.voice.as_os_str().is_empty();
     if paths.voice.as_os_str().is_empty() {
         anyhow::ensure!(paths.index.is_none(), "--index requires --model");

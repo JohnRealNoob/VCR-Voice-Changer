@@ -652,8 +652,10 @@ impl eframe::App for Desktop {
                 self.live = None;
             }
         }
-        if self.live.is_some() || self.loading.is_some() {
+        if self.loading.is_some() {
             context.request_repaint_after(Duration::from_millis(60));
+        } else if self.live.is_some() {
+            context.request_repaint_after(Duration::from_millis(100));
         }
 
         egui::CentralPanel::default().show(context, |ui| {
@@ -842,8 +844,9 @@ impl eframe::App for Desktop {
                         let meter = live.meter.lock().unwrap();
                         ui.add(egui::ProgressBar::new(meter.volume.sqrt()).text("Input level"));
                         ui.label(format!(
-                            "{:.0} ms processing per block",
-                            meter.latency * 1000.0
+                            "{:.0} ms processing / {:.0} ms audio",
+                            meter.processing_seconds * 1000.0,
+                            meter.block_seconds * 1000.0
                         ));
                         drop(meter);
                         if ui.button("Stop").clicked() {
