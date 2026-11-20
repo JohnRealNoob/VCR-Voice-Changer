@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fs,
     path::{Path, PathBuf},
-    time::UNIX_EPOCH,
+    time::SystemTime,
 };
 
 use eframe::egui::{
@@ -474,7 +474,7 @@ pub fn paint_sparkline(ui: &mut Ui, palette: &Palette, samples: &[f32], budget_m
 struct CacheKey {
     path: PathBuf,
     len: u64,
-    mtime_secs: u64,
+    modified: Option<SystemTime>,
 }
 
 #[derive(Default)]
@@ -488,16 +488,10 @@ impl PortraitCache {
         let Ok(meta) = fs::metadata(path) else {
             return None;
         };
-        let len = meta.len();
-        let mtime_secs = meta
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_secs());
         let key = CacheKey {
             path: path.to_path_buf(),
-            len,
-            mtime_secs,
+            len: meta.len(),
+            modified: meta.modified().ok(),
         };
         if let Some(cached) = self.entries.get(&key) {
             return cached.clone();

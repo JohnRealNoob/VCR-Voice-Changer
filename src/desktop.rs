@@ -69,7 +69,7 @@ enum LibrarySort {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ManageScreen {
     List,
-    Upload(u32),
+    Upload(Option<u32>),
     DownloadSample(u32),
     Edit(u32),
 }
@@ -340,8 +340,8 @@ struct Desktop {
     // Modal working states
     manage_show_empty: bool,
     manage_search: String,
-    upload_voice: PathBuf,
-    upload_index: Option<PathBuf>,
+    upload_paths: ModelPaths,
+    upload_portrait: PathBuf,
     sample_lang_filter: String,
     sample_index: bool,
     edit_draft: EditDraft,
@@ -473,8 +473,8 @@ impl Desktop {
             sparkline: VecDeque::with_capacity(MAX_SPARKLINE_POINTS),
             manage_show_empty: false,
             manage_search: String::new(),
-            upload_voice: PathBuf::new(),
-            upload_index: None,
+            upload_paths: ModelPaths::default(),
+            upload_portrait: PathBuf::new(),
             sample_lang_filter: "All".into(),
             sample_index: true,
             edit_draft: EditDraft::default(),
@@ -1055,12 +1055,15 @@ impl Desktop {
                             {
                                 self.modal = Some(Modal::ResetConfirm);
                             }
-                            if studio::pill_button(
-                                ui,
-                                palette,
-                                self.theme.label(),
-                                PillStyle::Secondary,
-                                true,
+                            if setting_help(
+                                studio::pill_button(
+                                    ui,
+                                    palette,
+                                    self.theme.label(),
+                                    PillStyle::Secondary,
+                                    true,
+                                ),
+                                "Switches the app between light and dark themes.",
                             )
                             .clicked()
                             {
@@ -1154,10 +1157,16 @@ impl Desktop {
         }
     }
 
+    fn open_library_upload(&mut self, slot: Option<u32>, paths: ModelPaths) {
+        self.upload_paths = paths;
+        self.upload_portrait.clear();
+        self.modal = Some(Modal::ManageModels(ManageScreen::Upload(slot)));
+    }
+
     fn render_voice_library_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, palette: &Palette) {
         studio::card_frame(palette, false).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new("Voice library")
                         .size(17.0)
@@ -1170,19 +1179,19 @@ impl Desktop {
                     &format!("{}", self.library.slots.len()),
                     palette.muted,
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if studio::pill_button(
-                        ui,
-                        palette,
-                        "Manage models",
-                        PillStyle::Secondary,
-                        self.model_idle(),
-                    )
+                let idle = self.model_idle();
+                if studio::pill_button(ui, palette, "Add voice", PillStyle::Primary, idle).clicked()
+                {
+                    let mut paths = self.paths.clone();
+                    paths.voice.clear();
+                    paths.index = None;
+                    self.open_library_upload(None, paths);
+                }
+                if studio::pill_button(ui, palette, "Manage models", PillStyle::Secondary, idle)
                     .clicked()
-                    {
-                        self.modal = Some(Modal::ManageModels(ManageScreen::List));
-                    }
-                });
+                {
+                    self.modal = Some(Modal::ManageModels(ManageScreen::List));
+                }
             });
 
             ui.add_space(6.0);
@@ -1233,7 +1242,7 @@ impl Desktop {
                                 .color(palette.ink),
                         );
                         ui.label(
-                            RichText::new("Install a model into a slot or quick-load a .pth / .onnx file.")
+                            RichText::new("Use Add voice to save your first model.")
                                 .size(12.5)
                                 .color(palette.muted),
                         );
@@ -1243,24 +1252,13 @@ impl Desktop {
                                 ui,
                                 palette,
                                 "Quick load file...",
-                                PillStyle::Primary,
+                                PillStyle::Secondary,
                                 self.model_idle(),
                             )
                             .clicked()
                             {
                                 self.quick_paths = self.paths.clone();
                                 self.modal = Some(Modal::QuickLoad);
-                            }
-                            if studio::pill_button(
-                                ui,
-                                palette,
-                                "Manage models",
-                                PillStyle::Secondary,
-                                self.model_idle(),
-                            )
-                            .clicked()
-                            {
-                                self.modal = Some(Modal::ManageModels(ManageScreen::List));
                             }
                         });
                         ui.add_space(28.0);
@@ -1696,8 +1694,11 @@ impl Desktop {
             } else {
                 PillStyle::Secondary
             };
-            if studio::pill_button(ui, palette, "Pass-through", pt_style, !self.converting())
-                .clicked()
+            if setting_help(
+                studio::pill_button(ui, palette, "Pass-through", pt_style, !self.converting()),
+                "Routes the microphone to the output without converting the voice.",
+            )
+            .clicked()
             {
                 if self.pass_through {
                     self.pass_through = false;
@@ -1716,36 +1717,46 @@ impl Desktop {
         ui.label(RichText::new("VOL").size(11.0).strong().color(palette.muted));
         let (mut g_in, mut g_out, mut g_mon, monitor_enabled) = self.read_gains();
         let old_gains = (g_in, g_out, g_mon);
-        labeled_row(ui, "in", |ui| {
-            ui.add(
-                egui::Slider::new(&mut g_in, 0.0..=2.5)
-                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                    .custom_parser(|s| {
-                        s.trim()
-                            .trim_end_matches('%')
-                            .parse::<f64>()
-                            .ok()
-                            .map(|pct| pct / 100.0)
-                    })
-                    .clamping(SliderClamping::Never),
-            );
-        });
-        labeled_row(ui, "out", |ui| {
-            ui.add(
-                egui::Slider::new(&mut g_out, 0.0..=4.0)
-                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                    .custom_parser(|s| {
-                        s.trim()
-                            .trim_end_matches('%')
-                            .parse::<f64>()
-                            .ok()
-                            .map(|pct| pct / 100.0)
-                    })
-                    .clamping(SliderClamping::Never),
-            );
-        });
+        labeled_row(
+            ui,
+            "in",
+            "Microphone gain before conversion. 100% leaves the input level unchanged.",
+            |ui| {
+                ui.add(
+                    egui::Slider::new(&mut g_in, 0.0..=2.5)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                        .custom_parser(|s| {
+                            s.trim()
+                                .trim_end_matches('%')
+                                .parse::<f64>()
+                                .ok()
+                                .map(|pct| pct / 100.0)
+                        })
+                        .clamping(SliderClamping::Never),
+                );
+            },
+        );
+        labeled_row(
+            ui,
+            "out",
+            "Main output gain after conversion. 100% leaves the output level unchanged.",
+            |ui| {
+                ui.add(
+                    egui::Slider::new(&mut g_out, 0.0..=4.0)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                        .custom_parser(|s| {
+                            s.trim()
+                                .trim_end_matches('%')
+                                .parse::<f64>()
+                                .ok()
+                                .map(|pct| pct / 100.0)
+                        })
+                        .clamping(SliderClamping::Never),
+                );
+            },
+        );
         ui.add_enabled_ui(monitor_enabled, |ui| {
-            labeled_row(ui, "mon", |ui| {
+            labeled_row(ui, "mon", "Listening level for the separate monitor device. Select a monitor to enable this control.", |ui| {
                 ui.add(
                     egui::Slider::new(&mut g_mon, 0.0..=4.0)
                         .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
@@ -1766,59 +1777,70 @@ impl Desktop {
 
         ui.add_space(6.0);
         let old_controls = self.controls;
-        labeled_row(ui, "PITCH", |ui| {
-            ui.add(egui::Slider::new(&mut self.controls.transpose, -50..=50).suffix(" st"));
-        });
-        labeled_row(ui, "FORMANT SHIFT", |ui| {
-            ui.add(
-                egui::Slider::new(&mut self.controls.formant, -5.0..=5.0)
-                    .step_by(0.1)
-                    .clamping(SliderClamping::Never),
-            );
-        });
+        labeled_row(
+            ui,
+            "PITCH",
+            "Raises or lowers the converted voice in semitones. Zero keeps the original pitch.",
+            |ui| {
+                ui.add(egui::Slider::new(&mut self.controls.transpose, -50..=50).suffix(" st"));
+            },
+        );
+        labeled_row(
+            ui,
+            "FORMANT SHIFT",
+            "Shifts vocal resonance. Positive values generally sound brighter and negative values darker.",
+            |ui| {
+                ui.add(
+                    egui::Slider::new(&mut self.controls.formant, -5.0..=5.0)
+                        .step_by(0.1)
+                        .clamping(SliderClamping::Never),
+                );
+            },
+        );
         let has_index = active_slot.as_ref().is_some_and(|s| s.has_index)
-            || self
-                .paths
-                .index
-                .as_ref()
-                .is_some_and(|path| path.is_file());
+            || self.paths.index.as_ref().is_some_and(|path| path.is_file());
         ui.add_enabled_ui(has_index, |ui| {
-            labeled_row(ui, "INDEX", |ui| {
+            labeled_row(ui, "INDEX", "Controls how much the matching FAISS index influences the voice. Zero disables index blending.", |ui| {
                 ui.add(egui::Slider::new(&mut self.controls.index_ratio, 0.0..=1.0).step_by(0.1));
             });
         });
 
-        labeled_row(ui, "SPEAKER", |ui| {
-            if let Some(slot) = active_slot
-                && !slot.speakers.is_empty()
-            {
-                let selected_label = slot
-                    .speakers
-                    .iter()
-                    .find(|(id, _)| *id == self.controls.speaker)
-                    .map_or_else(
-                        || format!("Speaker {}", self.controls.speaker),
-                        |(id, label)| format!("{id}: {label}"),
+        labeled_row(
+            ui,
+            "SPEAKER",
+            "Selects the target speaker in the loaded RVC model.",
+            |ui| {
+                if let Some(slot) = active_slot
+                    && !slot.speakers.is_empty()
+                {
+                    let selected_label = slot
+                        .speakers
+                        .iter()
+                        .find(|(id, _)| *id == self.controls.speaker)
+                        .map_or_else(
+                            || format!("Speaker {}", self.controls.speaker),
+                            |(id, label)| format!("{id}: {label}"),
+                        );
+                    ComboBox::from_id_salt("live-speaker")
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            for (id, label) in &slot.speakers {
+                                ui.selectable_value(
+                                    &mut self.controls.speaker,
+                                    *id,
+                                    format!("{id}: {label}"),
+                                );
+                            }
+                        });
+                } else {
+                    ui.add(
+                        egui::DragValue::new(&mut self.controls.speaker)
+                            .range(0..=65_535)
+                            .prefix("ID "),
                     );
-                ComboBox::from_id_salt("live-speaker")
-                    .selected_text(selected_label)
-                    .show_ui(ui, |ui| {
-                        for (id, label) in &slot.speakers {
-                            ui.selectable_value(
-                                &mut self.controls.speaker,
-                                *id,
-                                format!("{id}: {label}"),
-                            );
-                        }
-                    });
-            } else {
-                ui.add(
-                    egui::DragValue::new(&mut self.controls.speaker)
-                        .range(0..=65_535)
-                        .prefix("ID "),
-                );
-            }
-        });
+                }
+            },
+        );
 
         if self.controls != old_controls {
             self.controls_dirty = true;
@@ -1826,13 +1848,13 @@ impl Desktop {
 
         ui.add_space(10.0);
         let can_save_defaults = active_slot.as_ref().is_some_and(|slot| slot.stored);
-        if studio::pill_button(
+        if setting_help(studio::pill_button(
             ui,
             palette,
             "Save setting",
             PillStyle::Secondary,
             can_save_defaults && self.loading.is_none(),
-        )
+        ), "Saves pitch, formant shift, index strength, and protection as defaults for this voice.")
         .clicked()
         {
             self.flush_pending(true);
@@ -1914,7 +1936,7 @@ impl Desktop {
             if use_cpal {
                 let old = (self.input_index, self.output_index, self.monitor_index);
                 ui.add_enabled_ui(!self.converting(), |ui| {
-                    labeled_row(ui, "Input", |ui| {
+                    labeled_row(ui, "Input", "Selects the microphone or other device that supplies audio for conversion.", |ui| {
                         device_picker(
                             ui,
                             "cpal-input",
@@ -1923,7 +1945,7 @@ impl Desktop {
                             &mut self.input_index,
                         );
                     });
-                    labeled_row(ui, "Output", |ui| {
+                    labeled_row(ui, "Output", "Selects the device that receives the conversion output, such as a virtual audio cable.", |ui| {
                         device_picker(
                             ui,
                             "cpal-output",
@@ -1932,7 +1954,7 @@ impl Desktop {
                             &mut self.output_index,
                         );
                     });
-                    labeled_row(ui, "Monitor", |ui| {
+                    labeled_row(ui, "Monitor", "Sends a separate copy of the output to a listening device such as headphones.", |ui| {
                         device_picker(ui, "cpal-monitor", "Off", &self.output, &mut self.monitor_index);
                     });
                 });
@@ -1952,7 +1974,10 @@ impl Desktop {
             );
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("SIO rec.").size(12.5).color(palette.muted));
+                setting_help(
+                    ui.label(RichText::new("SIO rec.").size(12.5).color(palette.muted)),
+                    "Records the input and output to WAV files in the tmp folder.",
+                );
                 if studio::pill_button(
                     ui,
                     palette,
@@ -2020,7 +2045,7 @@ impl Desktop {
         let host_filter = self.host_api_filter.clone();
 
         ui.add_enabled_ui(!converting, |ui| {
-            labeled_row(ui, "Host API", |ui| {
+            labeled_row(ui, "Host API", "Filters the PortAudio device lists by driver interface, such as WASAPI or ASIO.", |ui| {
                 ComboBox::from_id_salt("pa-host-api")
                     .selected_text(&self.host_api_filter)
                     .show_ui(ui, |ui| {
@@ -2031,7 +2056,7 @@ impl Desktop {
                     });
             });
 
-            labeled_row(ui, "Input", |ui| {
+            labeled_row(ui, "Input", "Selects the microphone or other device that supplies audio for conversion.", |ui| {
                 if native_device_picker(
                     ui,
                     "pa-input",
@@ -2045,7 +2070,7 @@ impl Desktop {
                     changed = true;
                 }
             });
-            labeled_row(ui, "Output", |ui| {
+            labeled_row(ui, "Output", "Selects the device that receives the conversion output, such as a virtual audio cable.", |ui| {
                 if native_device_picker(
                     ui,
                     "pa-output",
@@ -2059,7 +2084,7 @@ impl Desktop {
                     changed = true;
                 }
             });
-            labeled_row(ui, "Monitor", |ui| {
+            labeled_row(ui, "Monitor", "Sends a separate copy of the output to a listening device such as headphones.", |ui| {
                 if native_device_picker(
                     ui,
                     "pa-monitor",
@@ -2077,7 +2102,7 @@ impl Desktop {
             let in_asio = is_asio_device(&settings.input_devices, settings.input_id);
             let out_asio = is_asio_device(&settings.output_devices, settings.output_id);
             if in_asio || out_asio {
-                labeled_row(ui, "ASIO Ch.", |ui| {
+                labeled_row(ui, "ASIO Ch.", "Selects zero-based input and output channels for ASIO devices. Default uses the driver's default routing.", |ui| {
                     ui.horizontal(|ui| {
                         changed |= ui
                             .add(
@@ -2111,7 +2136,7 @@ impl Desktop {
                 });
             }
 
-            labeled_row(ui, "S.R.", |ui| {
+            labeled_row(ui, "S.R.", "Sets the sample rate for the PortAudio microphone and main output. Both devices must support it.", |ui| {
                 let before = settings.rate;
                 ComboBox::from_id_salt("pa-sample-rate")
                     .selected_text(format!("{} Hz", settings.rate))
@@ -2138,9 +2163,10 @@ impl Desktop {
                 }
             });
 
-            changed |= ui
-                .checkbox(&mut settings.exclusive, "WASAPI exclusive")
-                .changed();
+            changed |= setting_help(
+                ui.checkbox(&mut settings.exclusive, "WASAPI exclusive"),
+                "Requests sole access to selected WASAPI devices while audio is running.",
+            ).changed();
         });
         self.portaudio_dirty |= changed;
     }
@@ -2160,7 +2186,7 @@ impl Desktop {
             let startup_pitch = crate::engine::startup_pitch_name();
 
             ui.add_enabled_ui(idle, |ui| {
-                labeled_row(ui, "F0 Det.", |ui| {
+                labeled_row(ui, "F0 Det.", "Selects the algorithm used to estimate voice pitch for models that use F0.", |ui| {
                     let selected_label = match self.pitch_detector.as_deref() {
                         Some(detector) => pitch_label(detector).to_owned(),
                         None => {
@@ -2202,7 +2228,7 @@ impl Desktop {
             });
 
             let old_sens = self.controls.silence_db;
-            labeled_row(ui, "In. Sens.", |ui| {
+            labeled_row(ui, "In. Sens.", "Silences blocks below this input level in dB. A higher threshold mutes more quiet audio.", |ui| {
                 ui.add(
                     egui::Slider::new(&mut self.controls.silence_db, -90.0..=-60.0)
                         .step_by(1.0)
@@ -2216,7 +2242,7 @@ impl Desktop {
 
             ui.add_enabled_ui(!self.converting(), |ui| {
                 let old_chunk = self.chunk_size;
-                labeled_row(ui, "CHUNK", |ui| {
+                labeled_row(ui, "CHUNK", "Sets the audio block size. Smaller blocks reduce capture delay and give the model less time to finish each block.", |ui| {
                     ui.horizontal(|ui| {
                         ui.add(egui::Slider::new(&mut self.chunk_size, 1..=1024));
                         ui.label(
@@ -2231,7 +2257,7 @@ impl Desktop {
                 }
 
                 let old_extra = self.controls.context_seconds;
-                labeled_row(ui, "EXTRA", |ui| {
+                labeled_row(ui, "EXTRA", "Adds preceding audio as conversion context. More context increases the amount of audio the model processes.", |ui| {
                     ui.add(
                         egui::Slider::new(&mut self.controls.context_seconds, 0.1..=5.0)
                             .step_by(0.1)
@@ -2245,7 +2271,7 @@ impl Desktop {
             });
 
             ui.add_enabled_ui(idle, |ui| {
-                labeled_row(ui, "GPU", |ui| {
+                labeled_row(ui, "GPU", "Selects the inference backend and device used to run the voice model.", |ui| {
                     let candidates = self.backend_candidates();
                     let mut next_backend = self.backend;
                     let selected_label = self.backend_label(self.backend);
@@ -2378,11 +2404,10 @@ impl Desktop {
 
         let (title, max_w) = match &current_modal {
             Modal::ManageModels(ManageScreen::List) => ("Manage models", 740.0),
-            Modal::ManageModels(ManageScreen::Upload(id)) => {
-                let _ = id;
-                ("Upload model files", 560.0)
+            Modal::ManageModels(ManageScreen::Upload(_)) => ("Save voice to library", 560.0),
+            Modal::ManageModels(ManageScreen::DownloadSample(_)) => {
+                ("Download sample model", 640.0)
             }
-            Modal::ManageModels(ManageScreen::DownloadSample(_)) => ("Download sample model", 640.0),
             Modal::ManageModels(ManageScreen::Edit(_)) => ("Edit model slot", 560.0),
             Modal::MergeLab => ("Merge Lab", 580.0),
             Modal::AdvancedSettings => ("Advanced settings", 540.0),
@@ -2556,11 +2581,10 @@ impl Desktop {
                                                 )
                                                 .clicked()
                                                 {
-                                                    self.upload_voice.clear();
-                                                    self.upload_index = None;
-                                                    self.modal = Some(Modal::ManageModels(
-                                                        ManageScreen::Upload(id),
-                                                    ));
+                                                    let mut paths = self.paths.clone();
+                                                    paths.voice.clear();
+                                                    paths.index = None;
+                                                    self.open_library_upload(Some(id), paths);
                                                 }
                                             },
                                         );
@@ -2572,57 +2596,76 @@ impl Desktop {
                     });
             }
             ManageScreen::Upload(slot_id) => {
-                ui.label(
-                    RichText::new(format!("Target slot: #{slot_id}"))
-                        .strong()
-                        .color(palette.ink),
-                );
+                if let Some(id) = slot_id {
+                    let message = if self.library.slot(id).is_some() {
+                        format!("Saving here replaces the voice and portrait in slot #{id}.")
+                    } else {
+                        format!("Save a voice in slot #{id}.")
+                    };
+                    ui.label(message);
+                }
                 ui.add_space(6.0);
                 file_picker_row(
                     ui,
                     "Voice model",
-                    &mut self.upload_voice,
+                    "The trained RVC model to copy into the Voice Library.",
+                    &mut self.upload_paths.voice,
                     "RVC model",
                     &["pth", "safetensors", "onnx"],
                 );
                 ui.horizontal(|ui| {
-                    let mut idx_path = self.upload_index.clone().unwrap_or_default();
-                    if file_picker_row(ui, "FAISS index", &mut idx_path, "FAISS index", &["index"]) {
-                        self.upload_index = Some(idx_path);
+                    let mut idx_path = self.upload_paths.index.clone().unwrap_or_default();
+                    if file_picker_row(ui, "FAISS index", "Optional matching feature index. Keep any companion index data file beside it.", &mut idx_path, "FAISS index", &["index"]) {
+                        self.upload_paths.index = Some(idx_path);
                     }
-                    if self.upload_index.is_some() && ui.small_button("Clear").clicked() {
-                        self.upload_index = None;
+                    if self.upload_paths.index.is_some() && ui.small_button("Clear").clicked() {
+                        self.upload_paths.index = None;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    file_picker_row(
+                        ui,
+                        "Portrait",
+                        "Optional PNG or JPEG image shown on the voice's library card.",
+                        &mut self.upload_portrait,
+                        "PNG or JPEG image",
+                        &["png", "jpg", "jpeg"],
+                    );
+                    if !self.upload_portrait.as_os_str().is_empty()
+                        && ui.small_button("Clear").clicked()
+                    {
+                        self.upload_portrait.clear();
                     }
                 });
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    if studio::pill_button(ui, palette, "Back", PillStyle::Secondary, true)
+                    if studio::pill_button(ui, palette, "Cancel", PillStyle::Secondary, true)
                         .clicked()
                     {
-                        self.modal = Some(Modal::ManageModels(ManageScreen::List));
+                        self.modal = slot_id.map(|_| Modal::ManageModels(ManageScreen::List));
                     }
-                    let ready = idle && self.upload_voice.is_file();
+                    let ready = idle && !self.upload_paths.voice.as_os_str().is_empty();
                     if studio::pill_button(
                         ui,
                         palette,
-                        &format!("Install to #{slot_id}"),
+                        "Save to library",
                         PillStyle::Primary,
                         ready,
                     )
                     .clicked()
                     {
-                        let mut paths = self.paths.clone();
-                        paths.voice = self.upload_voice.clone();
-                        paths.index = self.upload_index.clone().filter(|p| p.is_file());
-                        let backend = self.backend;
+                        let paths = self.upload_paths.clone();
+                        let portrait = self.upload_portrait.clone();
                         self.model_task(
-                            "Installing model...",
-                            "Model installed",
+                            "Saving voice to library...",
+                            "Voice saved to library",
                             move |engine| {
-                                crate::management::install_local(engine, slot_id, &paths, backend)
+                                let portrait = (!portrait.as_os_str().is_empty())
+                                    .then_some(portrait.as_path());
+                                crate::management::install_local(engine, slot_id, &paths, portrait)
                             },
                         );
-                        self.modal = Some(Modal::ManageModels(ManageScreen::List));
+                        self.modal = slot_id.map(|_| Modal::ManageModels(ManageScreen::List));
                     }
                 });
             }
@@ -2638,7 +2681,10 @@ impl Desktop {
                             .strong()
                             .color(palette.ink),
                     );
-                    ui.checkbox(&mut self.sample_index, "Include FAISS index");
+                    setting_help(
+                        ui.checkbox(&mut self.sample_index, "Include FAISS index"),
+                        "Also downloads the sample's matching feature index when available.",
+                    );
                 });
                 ui.add_space(6.0);
 
@@ -2788,21 +2834,46 @@ impl Desktop {
                 {
                     self.open_edit_modal(&slot);
                 }
-                labeled_row(ui, "Name", |ui| {
-                    ui.text_edit_singleline(&mut self.edit_draft.name);
-                });
-                labeled_row(ui, "Credit", |ui| {
-                    ui.text_edit_singleline(&mut self.edit_draft.credit);
-                });
-                labeled_row(ui, "Terms URL", |ui| {
-                    ui.text_edit_singleline(&mut self.edit_draft.terms_url);
-                });
-                labeled_row(ui, "Description", |ui| {
-                    ui.text_edit_multiline(&mut self.edit_draft.description);
-                });
-                labeled_row(ui, "Speakers JSON", |ui| {
-                    ui.text_edit_singleline(&mut self.edit_draft.speakers_json);
-                });
+                labeled_row(
+                    ui,
+                    "Name",
+                    "Sets the name displayed on this voice's library card.",
+                    |ui| {
+                        ui.text_edit_singleline(&mut self.edit_draft.name);
+                    },
+                );
+                labeled_row(
+                    ui,
+                    "Credit",
+                    "Credits the model's creator or source.",
+                    |ui| {
+                        ui.text_edit_singleline(&mut self.edit_draft.credit);
+                    },
+                );
+                labeled_row(
+                    ui,
+                    "Terms URL",
+                    "Links to the model's terms of use.",
+                    |ui| {
+                        ui.text_edit_singleline(&mut self.edit_draft.terms_url);
+                    },
+                );
+                labeled_row(
+                    ui,
+                    "Description",
+                    "Adds notes to this voice's library entry.",
+                    |ui| {
+                        ui.text_edit_multiline(&mut self.edit_draft.description);
+                    },
+                );
+                labeled_row(
+                    ui,
+                    "Speakers JSON",
+                    "Maps speaker IDs to display names. Use a JSON object with numeric IDs as keys.",
+                    |ui| {
+                        ui.text_edit_singleline(&mut self.edit_draft.speakers_json);
+                    },
+                );
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if studio::pill_button(ui, palette, "Back", PillStyle::Secondary, true)
@@ -2813,7 +2884,7 @@ impl Desktop {
                     if studio::pill_button(
                         ui,
                         palette,
-                        "Change icon...",
+                        "Change portrait...",
                         PillStyle::Secondary,
                         idle,
                     )
@@ -2890,7 +2961,7 @@ impl Desktop {
                 8,
             );
             let clicked_icon = icon_resp.clicked();
-            icon_resp.on_hover_text("Click to set slot portrait icon (.png / .jpg)");
+            icon_resp.on_hover_text("Click to change the portrait. Choose a PNG or JPEG image.");
             if clicked_icon && idle && slot.stored {
                 if let Some(old_path) = &slot.icon_path {
                     self.portraits.invalidate(old_path);
@@ -2979,9 +3050,10 @@ impl Desktop {
                     if studio::pill_button(ui, palette, "Upload", PillStyle::Secondary, idle)
                         .clicked()
                     {
-                        self.upload_voice.clear();
-                        self.upload_index = None;
-                        self.modal = Some(Modal::ManageModels(ManageScreen::Upload(slot.id)));
+                        let mut paths = self.paths.clone();
+                        paths.voice.clear();
+                        paths.index = None;
+                        self.open_library_upload(Some(slot.id), paths);
                     }
                     if studio::pill_button(ui, palette, "DL sample", PillStyle::Secondary, idle)
                         .clicked()
@@ -2996,10 +3068,10 @@ impl Desktop {
 
     fn pick_and_install_icon(&mut self, slot_id: u32) {
         if let Some(file) = rfd::FileDialog::new()
-            .add_filter("Images", &["png", "jpg", "jpeg", "gif"])
+            .add_filter("PNG or JPEG image", &["png", "jpg", "jpeg"])
             .pick_file()
         {
-            self.model_task("Updating slot icon...", "Slot icon updated", move |engine| {
+            self.model_task("Updating portrait...", "Portrait updated", move |engine| {
                 crate::management::install_icon_local(engine, slot_id, &file)
             });
         }
@@ -3058,7 +3130,7 @@ impl Desktop {
                         || String::from("Select model"),
                         |s| format!("#{} {}", s.id, s.name),
                     );
-                ComboBox::from_id_salt(("merge-slot", row_idx))
+                let source = ComboBox::from_id_salt(("merge-slot", row_idx))
                     .selected_text(label)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut slot_sel, None, "None");
@@ -3071,7 +3143,11 @@ impl Desktop {
                             );
                         }
                     });
-                ui.add(egui::Slider::new(&mut weight, 0..=100).suffix("%"));
+                setting_help(source.response, "Selects a source voice for the merge.");
+                setting_help(
+                    ui.add(egui::Slider::new(&mut weight, 0..=100).suffix("%")),
+                    "Sets this voice's relative weight in the merge. Zero excludes this voice.",
+                );
             });
             self.merge_rows[row_idx] = (slot_sel, weight);
         }
@@ -3106,10 +3182,13 @@ impl Desktop {
             .collect();
 
         ui.horizontal(|ui| {
-            ui.add(
-                egui::DragValue::new(&mut self.merge_target_slot)
-                    .range(0..=crate::slots::SLOT_COUNT - 1)
-                    .prefix("Target slot #"),
+            setting_help(
+                ui.add(
+                    egui::DragValue::new(&mut self.merge_target_slot)
+                        .range(0..=crate::slots::SLOT_COUNT - 1)
+                        .prefix("Target slot #"),
+                ),
+                "Selects the library slot where the merged voice will be saved.",
             );
             if studio::pill_button(
                 ui,
@@ -3179,49 +3258,69 @@ impl Desktop {
     fn render_advanced_modal(&mut self, ui: &mut egui::Ui, palette: &Palette) {
         let idle = self.model_idle();
         let old_controls = self.controls;
-        labeled_row(ui, "Crossfade", |ui| {
-            ui.add_enabled_ui(!self.converting(), |ui| {
-                ui.add(
-                    egui::Slider::new(&mut self.controls.overlap_seconds, 0.05..=0.20)
-                        .step_by(0.01)
-                        .suffix(" s")
-                        .clamping(SliderClamping::Never),
+        labeled_row(
+            ui,
+            "Crossfade",
+            "Blends the overlap between successive converted blocks to smooth joins.",
+            |ui| {
+                ui.add_enabled_ui(!self.converting(), |ui| {
+                    ui.add(
+                        egui::Slider::new(&mut self.controls.overlap_seconds, 0.05..=0.20)
+                            .step_by(0.01)
+                            .suffix(" s")
+                            .clamping(SliderClamping::Never),
+                    );
+                });
+            },
+        );
+        labeled_row(
+            ui,
+            "SilenceFront",
+            "Skips the leading context window during pitch extraction to reduce pitch processing.",
+            |ui| {
+                ui.checkbox(
+                    &mut self.controls.silence_front,
+                    "Trim leading silence window before pitch extraction",
                 );
-            });
-        });
-        labeled_row(ui, "SilenceFront", |ui| {
-            ui.checkbox(
-                &mut self.controls.silence_front,
-                "Trim leading silence window before pitch extraction",
-            );
-        });
-        labeled_row(ui, "Protect", |ui| {
-            ui.add(
-                egui::Slider::new(&mut self.controls.protect, 0.0..=0.5)
-                    .step_by(0.05),
-            );
-        });
+            },
+        );
+        labeled_row(
+            ui,
+            "Protect",
+            "Lower values preserve more original features in unvoiced sounds such as consonants. 0.5 disables protection.",
+            |ui| {
+                ui.add(egui::Slider::new(&mut self.controls.protect, 0.0..=0.5).step_by(0.05));
+            },
+        );
         if self.controls != old_controls {
             self.controls_dirty = true;
         }
 
         ui.add_space(6.0);
         ui.add_enabled_ui(idle, |ui| {
-            if ui
-                .checkbox(&mut self.use_onnx, "Convert to ONNX / Use exported ONNX")
-                .changed()
+            if setting_help(
+                ui.checkbox(&mut self.use_onnx, "Convert to ONNX / Use exported ONNX"),
+                "Uses an ONNX export for compatible stored voices. Creates an export when needed.",
+            )
+            .changed()
             {
                 let value = self.use_onnx;
-                self.model_task("Updating ONNX mode...", "ONNX mode updated", move |engine| {
-                    crate::management::update_inference(
-                        engine,
-                        crate::management::InferenceSetting::UseOnnx(value),
-                    )
-                });
+                self.model_task(
+                    "Updating ONNX mode...",
+                    "ONNX mode updated",
+                    move |engine| {
+                        crate::management::update_inference(
+                            engine,
+                            crate::management::InferenceSetting::UseOnnx(value),
+                        )
+                    },
+                );
             }
-            if ui
-                .checkbox(&mut self.force_fp32, "Force FP32 precision")
-                .changed()
+            if setting_help(
+                ui.checkbox(&mut self.force_fp32, "Force FP32 precision"),
+                "Uses available full-precision versions of the ContentVec and pitch assets.",
+            )
+            .changed()
             {
                 let value = self.force_fp32;
                 self.model_task(
@@ -3236,9 +3335,12 @@ impl Desktop {
                 );
             }
         });
-        ui.checkbox(
-            &mut self.skip_passthrough_confirm,
-            "Skip Pass-through confirmation dialog",
+        setting_help(
+            ui.checkbox(
+                &mut self.skip_passthrough_confirm,
+                "Skip Pass-through confirmation dialog",
+            ),
+            "Enables pass-through without asking for confirmation during this session.",
         );
 
         ui.add_space(8.0);
@@ -3247,6 +3349,7 @@ impl Desktop {
                 file_picker_row(
                     ui,
                     "ContentVec",
+                    "The ContentVec ONNX model extracts speech features for voice conversion.",
                     &mut self.paths.contentvec,
                     "ONNX model",
                     &["onnx"],
@@ -3255,6 +3358,7 @@ impl Desktop {
                 if file_picker_row(
                     ui,
                     "Pitch model",
+                    "The pitch detector model used to estimate F0 when the selected voice requires it.",
                     &mut pitch,
                     "Pitch model",
                     &["onnx", "pt", "pth", "safetensors"],
@@ -3334,9 +3438,12 @@ impl Desktop {
                 .color(palette.ink),
         );
         ui.add_space(8.0);
-        ui.checkbox(
-            &mut self.skip_passthrough_confirm,
-            "Don't ask again this session",
+        setting_help(
+            ui.checkbox(
+                &mut self.skip_passthrough_confirm,
+                "Don't ask again this session",
+            ),
+            "Skips this confirmation until the app closes.",
         );
         ui.add_space(12.0);
         ui.horizontal(|ui| {
@@ -3358,6 +3465,7 @@ impl Desktop {
         file_picker_row(
             ui,
             "RVC voice",
+            "The trained RVC model to load directly or save to the library.",
             &mut self.quick_paths.voice,
             "RVC model",
             &["pth", "safetensors", "onnx"],
@@ -3365,6 +3473,7 @@ impl Desktop {
         file_picker_row(
             ui,
             "ContentVec",
+            "The ContentVec ONNX model extracts speech features for voice conversion.",
             &mut self.quick_paths.contentvec,
             "ONNX model",
             &["onnx"],
@@ -3374,6 +3483,7 @@ impl Desktop {
             if file_picker_row(
                 ui,
                 "Pitch model",
+                "The pitch detector model used to estimate F0 when the selected voice requires it.",
                 &mut pitch,
                 "Pitch model",
                 &["onnx", "pt", "pth", "safetensors"],
@@ -3386,7 +3496,14 @@ impl Desktop {
         });
         ui.horizontal(|ui| {
             let mut index = self.quick_paths.index.clone().unwrap_or_default();
-            if file_picker_row(ui, "FAISS index", &mut index, "FAISS index", &["index"]) {
+            if file_picker_row(
+                ui,
+                "FAISS index",
+                "Optional matching feature index. Keep any companion index data file beside it.",
+                &mut index,
+                "FAISS index",
+                &["index"],
+            ) {
                 self.quick_paths.index = Some(index);
             }
             if self.quick_paths.index.is_some() && ui.small_button("Clear").clicked() {
@@ -3399,6 +3516,17 @@ impl Desktop {
                 self.modal = None;
             }
             let ready = idle && !self.quick_paths.voice.as_os_str().is_empty();
+            if studio::pill_button(
+                ui,
+                palette,
+                "Save to library...",
+                PillStyle::Secondary,
+                ready,
+            )
+            .clicked()
+            {
+                self.open_library_upload(None, self.quick_paths.clone());
+            }
             if studio::pill_button(ui, palette, "Load directly", PillStyle::Primary, ready)
                 .clicked()
             {
@@ -3605,8 +3733,21 @@ fn centered_workspace(ui: &mut egui::Ui, max_width: f32, content: impl FnOnce(&m
     });
 }
 
-fn labeled_row(ui: &mut egui::Ui, label: &str, widget: impl FnOnce(&mut egui::Ui)) {
-    ui.horizontal(|ui| {
+fn setting_help(response: egui::Response, description: &str) -> egui::Response {
+    if response.enabled() {
+        response.on_hover_text(description)
+    } else {
+        response.on_disabled_hover_text(description)
+    }
+}
+
+fn labeled_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    description: &str,
+    widget: impl FnOnce(&mut egui::Ui),
+) {
+    let row = ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
             Vec2::new(108.0, 22.0),
             Layout::left_to_right(Align::Center),
@@ -3616,11 +3757,18 @@ fn labeled_row(ui: &mut egui::Ui, label: &str, widget: impl FnOnce(&mut egui::Ui
         );
         widget(ui);
     });
+    let hover = ui.interact(
+        row.response.rect,
+        row.response.id.with("help"),
+        egui::Sense::hover(),
+    );
+    setting_help(hover, description);
 }
 
 fn file_picker_row(
     ui: &mut egui::Ui,
     title: &str,
+    description: &str,
     path: &mut PathBuf,
     filter_name: &str,
     formats: &[&str],
@@ -3631,10 +3779,10 @@ fn file_picker_row(
             Vec2::new(96.0, 22.0),
             Layout::left_to_right(Align::Center),
             |ui| {
-                ui.label(title);
+                setting_help(ui.label(title), description);
             },
         );
-        if ui.button("Browse...").clicked()
+        if setting_help(ui.button("Browse..."), description).clicked()
             && let Some(file) = rfd::FileDialog::new()
                 .add_filter(filter_name, formats)
                 .pick_file()
@@ -3643,14 +3791,16 @@ fn file_picker_row(
             picked = true;
         }
         if path.as_os_str().is_empty() {
-            ui.label(RichText::new("None selected").weak());
+            setting_help(ui.label(RichText::new("None selected").weak()), description);
         } else {
             let name = path
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or("Selected file");
-            ui.label(RichText::new(name).weak())
-                .on_hover_text(path.display().to_string());
+            setting_help(
+                ui.label(RichText::new(name).weak()),
+                &format!("{description}\n{}", path.display()),
+            );
         }
     });
     picked

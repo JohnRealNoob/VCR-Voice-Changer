@@ -4,14 +4,9 @@ VC-RUST is a native desktop port of the Voice Changer checkout at source revisio
 
 ## Windows NVIDIA setup
 
-Build with Rust 1.96.1 or later and the MSVC toolchain. The CUDA launcher uses the inference assets and libraries from the original Windows CUDA package.
+Double-click **Start Voice Changer.cmd** in File Explorer. The launcher uses the original Windows CUDA package at `..\voice-changer\dist\windows-cuda\MMVCServerSIO`, relative to the launcher directory. From a source checkout, the launcher builds the app on first run if needed. That build requires Rust 1.96.1 or later and the MSVC toolchain.
 
-~~~powershell
-cargo build --release --locked
-.\run-cuda.ps1
-~~~
-
-The launcher defaults to FP32 ContentVec and uses FCPE for lighter CUDA processing when the asset is available. FCPE and RMVPE can produce different pitch estimates. Use `-PitchDetector RMVPE` to select RMVPE. `-HalfPrecision` selects packaged FP16 ContentVec and, when selected, FP16 RMVPE. Use `-SourcePackage` for a different Windows CUDA package location. Saved slots can use their own asset paths, and saved inference settings still apply. Pass CLI options as an array with `-AppArguments`. Model and index paths in that array are relative to the VC-RUST directory unless you pass absolute paths. The desktop can also load a voice and index through the file pickers.
+For custom options, run `.\run-cuda.ps1` from PowerShell. The launcher defaults to FP32 ContentVec and RMVPE, with an FCPE fallback if RMVPE is missing and FCPE is available. Use `-PitchDetector FCPE` to select FCPE. `-HalfPrecision` selects packaged FP16 ContentVec and, when selected, FP16 RMVPE. Use `-SourcePackage` for a different Windows CUDA package location. Saved slots can use their own asset paths, and saved inference settings still apply. Pass CLI options as an array with `-AppArguments`. Model and index paths in that array are relative to the VC-RUST directory unless you pass absolute paths.
 
 Packaged Windows builds include the launcher beside the executable. Run it with `-SourcePackage` if the original CUDA package is in another location.
 
@@ -23,10 +18,10 @@ If you have ONNX Runtime and need the original pretrained assets, run cargo run 
 
 ### Desktop
 
-1. Select an RVC voice in .pth, .safetensors, or .onnx format and add its matching FAISS index if desired.
-2. Load the model, or install it in a numbered slot from **Model library**. The library also supports sample downloads, saving conversion defaults, editing model information, merging, and ONNX export.
-3. Select the microphone, output, and optional monitor. Adjust the conversion settings and start. **Pass-through** checks routing without loading a model.
-4. Enable **Record input and output** to write PCM16 WAVs to tmp/in.wav and tmp/out.wav. The WAV sample rates stay fixed for the recording session, even if the live device or client changes rates.
+1. In **Voice library**, click **Add voice**. Pick a .pth, .safetensors, or .onnx voice and optionally a matching FAISS index and a PNG or JPEG portrait. Click **Save to library** to copy the files into the next empty slot under `model_dir`. The voice will be available after restarting.
+2. Click the saved voice's card to load it. To change its portrait later, open **Manage models** and click the image beside the voice. The library also supports sample downloads, saving conversion defaults, editing model information, merging, and ONNX export.
+3. Select the microphone, output, and optional monitor. Hover over a setting for its description. Adjust the conversion settings and start. **Pass-through** checks routing without loading a model.
+4. Click **start** under **ServerIO Analyzer** to record PCM16 WAVs to `tmp/in.wav` and `tmp/out.wav`. The WAV sample rates stay fixed for the recording session, even if the live device or client changes rates.
 
 To use the Windows driver modes from the original package, set VC_PORTAUDIO_PATH to its _internal\_sounddevice_data\portaudio-binaries\libportaudio64bit-asio.dll. The desktop then shows the PortAudio device list, WASAPI exclusive mode, and ASIO channel selectors. PortAudio duplex requires a common rate for the microphone and main output. The monitor can use a separate rate. A supported ASIO driver has to be installed for ASIO devices to appear. The default Windows audio path uses CPAL.
 

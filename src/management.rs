@@ -476,11 +476,23 @@ pub fn install(engine: &SharedEngine, index: u32, stage: Staging, mut slot: Slot
 
 pub fn install_local(
     engine: &SharedEngine,
-    index: u32,
+    target: Option<u32>,
     paths: &ModelPaths,
-    backend: Backend,
+    portrait: Option<&Path>,
 ) -> Result<()> {
-    let root = engine.lock().unwrap().model_root.clone();
+    let (root, index, backend) = {
+        let state = engine.lock().unwrap();
+        let root = &state.model_root;
+        let index = match target {
+            Some(index) => index,
+            None => (0..SLOT_COUNT)
+                .find(|index| {
+                    !state.slots.contains_key(index) && !root.join(index.to_string()).exists()
+                })
+                .context("The Voice Library has no empty slots")?,
+        };
+        (root.clone(), index, state.backend)
+    };
     let stage = Slot::prepare(&root, index, paths)?;
     let copy = |path: &Path| -> Result<String> {
         let name = path
@@ -500,15 +512,33 @@ pub fn install_local(
     let voice = copy(&paths.voice)?;
     let faiss = paths.index.as_deref().map(copy).transpose()?;
     if let (Some(index), Some(staged)) = (&paths.index, &faiss)
-        && let Some((name, _)) = Index::sidecar(&stage.payload.join(staged))?
+        && let Some((name, length)) = Index::sidecar(&stage.payload.join(staged))?
     {
-        let sidecar = index.with_file_name(name);
+        let sidecar = index.with_file_name(&name);
         ensure!(!is_redirect(&sidecar)?, "Invalid FAISS sidecar file");
         copy(&sidecar)
             .with_context(|| format!("Missing FAISS sidecar file {}", sidecar.display()))?;
+        ensure!(
+            fs::metadata(stage.payload.join(name))?.len() == length,
+            "Incorrect FAISS sidecar length"
+        );
     }
-    let slot = stage.candidate(&voice, faiss.as_deref())?;
-    activate_install(engine, stage, slot, index, backend)
+    let mut slot = stage.candidate(&voice, faiss.as_deref())?;
+    if let Some(source) = portrait {
+        let name = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("Invalid image filename")?;
+        let name = simple_filename(name)?;
+        let bytes = read_local_portrait(source, name)?;
+        write_new(&stage.payload.join(name), &bytes)?;
+        slot.info["iconFile"] = json!(name);
+    }
+    if target.is_some() {
+        activate_install(engine, stage, slot, index, backend)
+    } else {
+        install(engine, index, stage, slot)
+    }
 }
 
 pub fn install_sample(
@@ -771,7 +801,8 @@ pub async fn asset(State(engine): State<SharedEngine>, request: Request) -> Resp
         ensure!(params.name == "iconFile", "Unsupported model asset");
         let name = simple_filename(&params.file)?;
         let source = uploaded("", name)?;
-        let info = copy_slot_icon(&engine, params.slot, &source, name)?;
+        let bytes = read_slot_icon(&source, name)?;
+        let info = copy_slot_icon(&engine, params.slot, name, &bytes)?;
         let _ = fs::remove_file(source);
         Ok(info)
     })
@@ -785,25 +816,11 @@ pub fn install_icon_local(engine: &SharedEngine, slot_id: u32, source: &Path) ->
         .and_then(|name| name.to_str())
         .context("Invalid image filename")?;
     let name = simple_filename(name)?;
-    copy_slot_icon(engine, slot_id, source, name).map(|_| ())
+    let bytes = read_local_portrait(source, name)?;
+    copy_slot_icon(engine, slot_id, name, &bytes).map(|_| ())
 }
 
-fn copy_slot_icon(
-    engine: &SharedEngine,
-    slot_id: u32,
-    source: &Path,
-    name: &str,
-) -> Result<Value> {
-    let extension = Path::new(name)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    ensure!(
-        matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif"),
-        "Invalid asset format"
-    );
-    ensure!(!is_redirect(source)?, "Invalid asset source");
+fn copy_slot_icon(engine: &SharedEngine, slot_id: u32, name: &str, bytes: &[u8]) -> Result<Value> {
     let mut state = engine.lock().unwrap();
     let slot = state
         .slots
@@ -824,6 +841,34 @@ fn copy_slot_icon(
                 .is_some_and(|value| value.eq_ignore_ascii_case(name))),
         "Invalid asset filename"
     );
+    if destination.exists() {
+        atomic_write(&destination, bytes)?;
+    } else {
+        write_new(&destination, bytes)?;
+    }
+    slot.update_info([("iconFile", json!(name))])?;
+    Ok(state.info())
+}
+
+fn read_local_portrait(source: &Path, name: &str) -> Result<Vec<u8>> {
+    let bytes = read_slot_icon(source, name)?;
+    let format = image::ImageFormat::from_path(name)?;
+    image::load_from_memory_with_format(&bytes, format)
+        .context("Could not open portrait as a PNG or JPEG image")?;
+    Ok(bytes)
+}
+
+fn read_slot_icon(source: &Path, name: &str) -> Result<Vec<u8>> {
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    ensure!(
+        matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif"),
+        "Invalid asset format"
+    );
+    ensure!(!is_redirect(source)?, "Invalid asset source");
     ensure!(
         fs::metadata(source)?.len() <= 16 << 20,
         "Model icon is too large"
@@ -833,13 +878,7 @@ fn copy_slot_icon(
         .take((16 << 20) + 1)
         .read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 16 << 20, "Model icon is too large");
-    if destination.exists() {
-        atomic_write(&destination, &bytes)?;
-    } else {
-        write_new(&destination, &bytes)?;
-    }
-    slot.update_info([("iconFile", json!(name))])?;
-    Ok(state.info())
+    Ok(bytes)
 }
 
 fn simple_filename(name: &str) -> Result<&str> {
@@ -974,7 +1013,7 @@ fn byte_range(value: &str, length: u64) -> Option<(u64, u64)> {
 
 #[cfg(test)]
 mod tests {
-    use super::byte_range;
+    use super::*;
 
     #[test]
     fn serves_open_ended_and_suffix_ranges_for_wave_seeking() {
@@ -983,5 +1022,71 @@ mod tests {
         assert_eq!(byte_range("bytes=-10", 100), Some((90, 99)));
         assert_eq!(byte_range("bytes=100-", 100), None);
         assert_eq!(byte_range("bytes=44-94,96-99", 100), None);
+    }
+
+    #[test]
+    fn library_import_preserves_voice_and_portrait_after_restart() -> Result<()> {
+        let directory = std::env::temp_dir().join(format!("vc-rust-library-{}", Uuid::new_v4()));
+        fs::create_dir(&directory)?;
+        let result = (|| {
+            let mut state = crate::engine::Engine::default();
+            state.model_root = directory.join("model_dir");
+            let engine = SharedEngine::new(Mutex::new(state));
+            let paths = ModelPaths {
+                voice: directory.join("Voice.safetensors"),
+                contentvec: directory.join("missing-contentvec.onnx"),
+                ..ModelPaths::default()
+            };
+            // Metadata is enough to register a voice without opening inference sessions.
+            Checkpoint {
+                metadata: [(
+                    "config".to_owned(),
+                    json!([
+                        1,
+                        1,
+                        2,
+                        2,
+                        2,
+                        1,
+                        1,
+                        3,
+                        0,
+                        "1",
+                        [3],
+                        [[1, 3, 5]],
+                        [10, 4, 8],
+                        8,
+                        [16, 8, 16],
+                        1,
+                        2,
+                        32000
+                    ]),
+                )]
+                .into(),
+                weights: Default::default(),
+            }
+            .save(&paths.voice)?;
+            let portrait = directory.join("Portrait.png");
+            fs::write(&portrait, b"invalid image")?;
+            assert!(install_local(&engine, None, &paths, Some(&portrait)).is_err());
+            assert!(engine.lock().unwrap().slots.is_empty());
+            assert!(!directory.join("model_dir/0").exists());
+
+            image::RgbImage::new(1, 1).save(&portrait)?;
+            install_local(&engine, None, &paths, Some(&portrait))?;
+            install_local(&engine, None, &paths, None)?;
+            assert_eq!(engine.lock().unwrap().selected_slot, None);
+            fs::remove_file(paths.voice)?;
+            fs::remove_file(portrait)?;
+
+            let stored = Slot::read_all(&directory.join("model_dir"));
+            assert_eq!(stored.keys().copied().collect::<Vec<_>>(), [0, 1]);
+            assert!(stored[&0].paths.voice.is_file());
+            assert_eq!(stored[&0].info["iconFile"], "Portrait.png");
+            assert!(image::open(directory.join("model_dir/0/Portrait.png")).is_ok());
+            Ok(())
+        })();
+        fs::remove_dir_all(directory).ok();
+        result
     }
 }
