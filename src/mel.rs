@@ -87,8 +87,15 @@ impl Spectrogram {
         let mut magnitudes = [0.0; WINDOW / 2 + 1];
         for frame in 0..count {
             let start = (frame * HOP) as isize - (WINDOW / 2) as isize;
-            for (index, (value, scale)) in window.iter_mut().zip(&self.hann).enumerate() {
-                *value = Complex32::new(reflect(audio, start + index as isize) * scale, 0.0);
+            if start >= 0 && start as usize + WINDOW <= audio.len() {
+                let frame = &audio[start as usize..][..WINDOW];
+                for ((value, scale), sample) in window.iter_mut().zip(&self.hann).zip(frame) {
+                    *value = Complex32::new(sample * scale, 0.0);
+                }
+            } else {
+                for (index, (value, scale)) in window.iter_mut().zip(&self.hann).enumerate() {
+                    *value = Complex32::new(reflect(audio, start + index as isize) * scale, 0.0);
+                }
             }
             self.fft.process_with_scratch(&mut window, &mut scratch);
             for (magnitude, value) in magnitudes.iter_mut().zip(&window) {
@@ -113,6 +120,9 @@ impl Spectrogram {
 }
 
 fn reflect(audio: &[f32], index: isize) -> f32 {
+    if audio.len() <= 1 {
+        return audio.first().copied().unwrap_or_default();
+    }
     let endpoint = audio.len() as isize - 1;
     let reflected = index.rem_euclid(2 * endpoint);
     audio[reflected.min(2 * endpoint - reflected) as usize]

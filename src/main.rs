@@ -131,7 +131,7 @@ fn main() -> anyhow::Result<()> {
     engine.lock().unwrap().audio_control = Some(controller);
     if !cli_model
         && let Some(slot) = selection
-        && let Err(error) = management::select(&engine, i64::from(slot))
+        && let Err(error) = management::restore_selection(&engine, i64::from(slot))
     {
         eprintln!("Could not restore model slot {slot}: {error:#}");
     }

@@ -1,4 +1,4 @@
-FROM rust:1.96-bookworm AS build
+FROM rust:1.96.1-bookworm AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libasound2-dev libudev-dev libxkbcommon-dev libwayland-dev pkg-config \
     && rm -rf /var/lib/apt/lists/*

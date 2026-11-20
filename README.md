@@ -4,7 +4,7 @@ VC-RUST is a native desktop port of the Voice Changer checkout at source revisio
 
 ## Windows NVIDIA setup
 
-Build with Rust 1.96 and the MSVC toolchain. The CUDA launcher uses the inference assets and libraries from the original Windows CUDA package.
+Build with Rust 1.96.1 or later and the MSVC toolchain. The CUDA launcher uses the inference assets and libraries from the original Windows CUDA package.
 
 ~~~powershell
 cargo build --release --locked
@@ -12,6 +12,8 @@ cargo build --release --locked
 ~~~
 
 The launcher defaults to FP32 ContentVec and RMVPE. Use `-HalfPrecision` to try the packaged FP16 variants, or `-SourcePackage` for a different Windows CUDA package location. Saved slots can use their own asset paths, and saved inference settings still apply. Pass CLI options as an array with `-AppArguments`. Model and index paths in that array are relative to the VC-RUST directory unless you pass absolute paths. The desktop can also load a voice and index through the file pickers.
+
+Packaged Windows builds include the launcher beside the executable. Run it with `-SourcePackage` if the original CUDA package is in another location.
 
 On the tested RTX 4080 Laptop GPU, Karu ran within the 256 ms audio block after warm-up. In the desktop, **Chunk size 96** selects that block length. The first CUDA inference took several seconds.
 
@@ -24,9 +26,9 @@ If you have ONNX Runtime and need the original pretrained assets, run cargo run 
 1. Select an RVC voice in .pth, .safetensors, or .onnx format and add its matching FAISS index if desired.
 2. Load the model, or install it in a numbered slot from **Model library**. The library also supports sample downloads, saving conversion defaults, editing model information, merging, and ONNX export.
 3. Select the microphone, output, and optional monitor. Adjust the conversion settings and start. **Pass-through** checks routing without loading a model.
-4. Enable **Record input and output** to write PCM16 WAVs to tmp/in.wav and tmp/out.wav.
+4. Enable **Record input and output** to write PCM16 WAVs to tmp/in.wav and tmp/out.wav. The WAV sample rates stay fixed for the recording session, even if the live device or client changes rates.
 
-To use the Windows driver modes from the original package, set VC_PORTAUDIO_PATH to its _internal\_sounddevice_data\portaudio-binaries\libportaudio64bit-asio.dll. The desktop then shows the PortAudio device list, WASAPI exclusive mode, and ASIO channel selectors. A supported ASIO driver has to be installed for ASIO devices to appear. The default Windows audio path uses CPAL.
+To use the Windows driver modes from the original package, set VC_PORTAUDIO_PATH to its _internal\_sounddevice_data\portaudio-binaries\libportaudio64bit-asio.dll. The desktop then shows the PortAudio device list, WASAPI exclusive mode, and ASIO channel selectors. PortAudio duplex requires a common rate for the microphone and main output. The monitor can use a separate rate. A supported ASIO driver has to be installed for ASIO devices to appear. The default Windows audio path uses CPAL.
 
 The pitch picker accepts the original Torch ZIP or SafeTensors checkpoints and the matching ONNX models for CREPE Tiny, CREPE Full, RMVPE, and FCPE. VC_MODEL_DIR and VC_SETTINGS_PATH override model_dir and stored_setting.json. Existing RVC slot directories with params.json can be reused. VC_SAMPLE_MODE selects a source sample preset. Leaving it unset only loads the production catalog.
 
@@ -53,7 +55,7 @@ When installing an on-disk FAISS index via /load_model, upload the companion dat
 
 ## macOS, Linux, and headless deployments
 
-The CI matrix builds Windows x64, Linux x64, and macOS for Intel and Apple Silicon. On Linux, the build needs the ALSA and window-system development headers listed in the workflow. Linux can use CPU, CUDA, or ROCm builds of ONNX Runtime. ROCm requires a runtime that includes the ROCm execution provider. [ONNX Runtime installation](https://onnxruntime.ai/docs/install/). [ROCm provider support](https://onnxruntime.ai/docs/execution-providers/ROCm-ExecutionProvider.html).
+The CI matrix builds Windows x64, Linux x64, and macOS for Intel and Apple Silicon. On Debian or Ubuntu, install `libasound2-dev libudev-dev libxkbcommon-dev libwayland-dev pkg-config` before building. Linux can use CPU, CUDA, or ROCm builds of ONNX Runtime. ROCm requires a runtime that includes the ROCm execution provider. [ONNX Runtime installation](https://onnxruntime.ai/docs/install/). [ROCm provider support](https://onnxruntime.ai/docs/execution-providers/ROCm-ExecutionProvider.html).
 
 macOS uses Core Audio for desktop audio. Set ORT_DYLIB_PATH to an ONNX Runtime 1.20 or later macOS library with CoreML support and choose **CoreML** or launch with `--backend coreml`. Apple Silicon defaults to CoreML when the provider is present. Choose **CPU** or use `--backend cpu` to select CPU explicitly. The legacy GPU ID `-1` selects the host default. [CoreML execution provider](https://onnxruntime.ai/docs/execution-providers/CoreML-ExecutionProvider.html).
 

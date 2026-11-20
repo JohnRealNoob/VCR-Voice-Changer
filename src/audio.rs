@@ -151,8 +151,18 @@ impl ServerAudio {
                 self.output_rate = self.rate;
                 self.monitor_rate = self.rate;
             }
-            "serverInputAudioSampleRate" => self.input_rate = bounded(value, 8_000, 192_000)?,
-            "serverOutputAudioSampleRate" => self.output_rate = bounded(value, 8_000, 192_000)?,
+            "serverInputAudioSampleRate" | "serverOutputAudioSampleRate" => {
+                let rate = bounded(value, 8_000, 192_000)?;
+                anyhow::ensure!(
+                    driver_name() != "portaudio" || rate == self.rate,
+                    "PortAudio duplex uses serverAudioSampleRate for the microphone and output"
+                );
+                if key == "serverInputAudioSampleRate" {
+                    self.input_rate = rate;
+                } else {
+                    self.output_rate = rate;
+                }
+            }
             "serverMonitorAudioSampleRate" => self.monitor_rate = bounded(value, 8_000, 192_000)?,
             "exclusiveMode" => self.exclusive = flag(value)?,
             "asioInputChannel" => self.asio_input = bounded(value, -1, i32::MAX)?,
@@ -409,11 +419,7 @@ impl LiveAudio {
         let monitor = (settings.monitor_id >= 0)
             .then(|| api.device(settings.monitor_id, false))
             .transpose()?;
-        let rate = if settings.rate == 0 {
-            input.rate
-        } else {
-            settings.rate
-        };
+        let rate = settings.rate;
         let monitor_rate = monitor.as_ref().map(|device| {
             if settings.monitor_rate == 0 {
                 device.rate
@@ -563,9 +569,16 @@ impl LiveAudio {
                             Ok(result) => {
                                 enqueue(&playback, &result.samples, gain, limit);
                                 if let Some((queue, rate, limit)) = &monitor {
-                                    let monitor =
-                                        crate::dsp::resample(&result.samples, output_rate, *rate);
-                                    enqueue(queue, &monitor, monitor_gain, *limit);
+                                    if output_rate == *rate {
+                                        enqueue(queue, &result.samples, monitor_gain, *limit);
+                                    } else {
+                                        let monitor = crate::dsp::resample(
+                                            &result.samples,
+                                            output_rate,
+                                            *rate,
+                                        );
+                                        enqueue(queue, &monitor, monitor_gain, *limit);
+                                    }
                                 }
                                 let mut meter = meter.lock().unwrap();
                                 meter.volume = result.volume;

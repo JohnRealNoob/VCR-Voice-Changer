@@ -74,8 +74,10 @@ fn set_server_audio(engine: &SharedEngine, enabled: bool) -> Result<()> {
     control.set(enabled)
 }
 
-pub fn select(engine: &SharedEngine, index: i64) -> Result<()> {
-    select_model(engine, index, false)
+pub fn restore_selection(engine: &SharedEngine, index: i64) -> Result<()> {
+    select_model(engine, index, false)?;
+    engine.lock().unwrap().restore_model_settings();
+    Ok(())
 }
 
 pub fn select_model(engine: &SharedEngine, index: i64, persist: bool) -> Result<()> {
@@ -480,7 +482,9 @@ fn activate_install(
     state.apply_defaults(&slot);
     state.slots.insert(index, slot);
     state.change_model(paths, backend, model, Some(index));
-    state.save_settings()?;
+    state.save_settings().with_context(|| {
+        format!("Slot {index} was installed and loaded, but startup settings could not be saved")
+    })?;
     Ok(())
 }
 

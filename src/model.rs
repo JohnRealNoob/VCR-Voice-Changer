@@ -679,7 +679,9 @@ impl Model {
             };
         }
         let scaled_rate = ((model_rate / 100) as f32 * formant_factor).floor() as u32 * 100;
-        let mut samples = resample(&samples, scaled_rate, output_rate);
+        if scaled_rate != output_rate {
+            samples = resample(&samples, scaled_rate, output_rate);
+        }
         let result = self
             .aligner
             .align(&mut samples, block)

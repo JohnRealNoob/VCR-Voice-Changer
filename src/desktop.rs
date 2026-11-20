@@ -57,6 +57,7 @@ struct Desktop {
     input_index: Option<usize>,
     output_index: Option<usize>,
     monitor_index: Option<usize>,
+    audio_preferences_dirty: bool,
     backend: Backend,
     paths: ModelPaths,
     gain: f32,
@@ -112,6 +113,7 @@ impl Desktop {
             input_index: None,
             output_index: None,
             monitor_index: None,
+            audio_preferences_dirty: false,
             backend,
             paths,
             gain: audio.output_gain,
@@ -179,7 +181,8 @@ impl Desktop {
         let paths = self.paths.clone();
         let backend = self.backend;
         self.model_task("Model loaded", move |engine| {
-            let model = paths.open(backend)?;
+            let force_fp32 = engine.lock().unwrap().force_fp32;
+            let model = paths.configured(None, force_fp32)?.open(backend)?;
             engine
                 .lock()
                 .unwrap()
@@ -543,7 +546,8 @@ impl Desktop {
             self.gain,
             self.monitor_gain,
         );
-        if old != new
+        self.audio_preferences_dirty |= old != new;
+        if self.audio_preferences_dirty
             && let Ok(mut state) = self.engine.try_lock()
         {
             let id = |index: Option<usize>| index.map_or(-1, |id| id as i32);
@@ -556,6 +560,10 @@ impl Desktop {
             if let Err(error) = state.save_settings() {
                 self.error = Some(format!("{error:#}"));
             }
+            self.audio_preferences_dirty = false;
+        }
+        if self.audio_preferences_dirty {
+            ui.ctx().request_repaint_after(Duration::from_millis(60));
         }
     }
 
@@ -598,13 +606,18 @@ impl Desktop {
                 .changed();
         }
         ui.collapsing("Audio driver settings", |ui| {
-            changed |= ui
+            if ui
                 .add(
                     egui::DragValue::new(&mut settings.rate)
                         .range(8_000..=192_000)
                         .suffix(" Hz"),
                 )
-                .changed();
+                .changed()
+            {
+                settings.input_rate = settings.rate;
+                settings.output_rate = settings.rate;
+                changed = true;
+            }
             changed |= ui
                 .checkbox(&mut settings.exclusive, "WASAPI exclusive mode")
                 .changed();

@@ -11,6 +11,9 @@ if ($AppArguments -contains '--backend') {
 }
 $SourcePackage = (Resolve-Path -LiteralPath $SourcePackage).Path
 $executable = Join-Path $PSScriptRoot 'target\release\vc-rust.exe'
+if (!(Test-Path -LiteralPath $executable -PathType Leaf)) {
+    $executable = Join-Path $PSScriptRoot 'vc-rust.exe'
+}
 $runtime = Join-Path $SourcePackage '_internal\onnxruntime\capi\onnxruntime.dll'
 $cudaLibraries = Join-Path $SourcePackage '_internal\torch\lib'
 $suffix = if ($HalfPrecision) { '.fp16.onnx' } else { '.onnx' }

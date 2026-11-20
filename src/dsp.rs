@@ -6,6 +6,9 @@ pub fn rms(samples: &[f32]) -> f32 {
 }
 
 pub fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
+    if from == 0 || to == 0 {
+        return Vec::new();
+    }
     if from == to || samples.is_empty() {
         return samples.to_vec();
     }
@@ -14,6 +17,46 @@ pub fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
     let cutoff = ratio.min(1.0) as f32 * 0.95;
     let size = (samples.len() as f64 * ratio).round() as usize;
     let radius = (8.0 / cutoff).ceil() as isize;
+    if from.is_multiple_of(to) {
+        // For an integer downsample ratio, all output frames share the same filter.
+        let step = (from / to) as isize;
+        let kernel: Vec<_> = (-radius + 1..radius)
+            .map(|offset| sinc_weight(-offset as f32, cutoff, radius))
+            .collect();
+        let total: f32 = kernel.iter().sum();
+        let last = samples.len() as isize - 1;
+        return (0..size)
+            .map(|frame| {
+                let start = frame as isize * step - radius + 1;
+                let value: f32 = if start >= 0 && start as usize + kernel.len() <= samples.len() {
+                    samples[start as usize..][..kernel.len()]
+                        .iter()
+                        .zip(&kernel)
+                        .map(|(sample, weight)| sample * weight)
+                        .sum()
+                } else {
+                    kernel
+                        .iter()
+                        .enumerate()
+                        .map(|(tap, weight)| {
+                            samples[(start + tap as isize).clamp(0, last) as usize] * weight
+                        })
+                        .sum()
+                };
+                value / total
+            })
+            .collect();
+    }
+    resample_fractional(samples, ratio, size, cutoff, radius)
+}
+
+fn resample_fractional(
+    samples: &[f32],
+    ratio: f64,
+    size: usize,
+    cutoff: f32,
+    radius: isize,
+) -> Vec<f32> {
     (0..size)
         .map(|frame| {
             let position = frame as f64 / ratio;
@@ -26,14 +69,7 @@ pub fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
                 if distance.abs() >= radius as f32 {
                     continue;
                 }
-                let angle = PI * distance * cutoff;
-                let sinc = if angle.abs() < 1e-6 {
-                    1.0
-                } else {
-                    angle.sin() / angle
-                };
-                let window = 0.5 + 0.5 * (PI * distance / radius as f32).cos();
-                let weight = cutoff * sinc * window;
+                let weight = sinc_weight(distance, cutoff, radius);
                 let bounded_index = index.clamp(0, samples.len() as isize - 1) as usize;
                 value += weight * samples[bounded_index];
                 total += weight;
@@ -41,6 +77,17 @@ pub fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
             value / total
         })
         .collect()
+}
+
+fn sinc_weight(distance: f32, cutoff: f32, radius: isize) -> f32 {
+    let angle = PI * distance * cutoff;
+    let sinc = if angle.abs() < 1e-6 {
+        1.0
+    } else {
+        angle.sin() / angle
+    };
+    let window = 0.5 + 0.5 * (PI * distance / radius as f32).cos();
+    cutoff * sinc * window
 }
 
 pub struct Aligner {
@@ -76,7 +123,13 @@ impl Aligner {
         }
         let mut best_offset = 0;
         let mut best_score = f32::NEG_INFINITY;
-        for offset in 0..=max_offset.min(self.search) {
+        // A reset or silent tail has zero correlation at every offset.
+        let offsets = if self.previous.iter().any(|&sample| sample != 0.0) {
+            max_offset.min(self.search) + 1
+        } else {
+            0
+        };
+        for offset in 0..offsets {
             let window = &audio[offset..offset + overlap];
             let mut dot = 0.0;
             let mut energy = 1e-8;
@@ -128,5 +181,29 @@ mod tests {
         let result = resample(&[0.25; 480], 48_000, 16_000);
         assert_eq!(result.len(), 160);
         assert!(result.iter().all(|sample| (sample - 0.25).abs() < 1e-6));
+    }
+
+    #[test]
+    fn integer_resampling_matches_fractional_filter_including_edges() {
+        let signal: Vec<_> = (0..379).map(|i| (i as f32 * 0.19).sin()).collect();
+        let ratio = 1.0 / 3.0;
+        let cutoff = ratio as f32 * 0.95;
+        for samples in [&signal[..2], &signal] {
+            let expected = resample_fractional(
+                samples,
+                ratio,
+                (samples.len() as f64 * ratio).round() as usize,
+                cutoff,
+                (8.0 / cutoff).ceil() as isize,
+            );
+            let actual = resample(samples, 48_000, 16_000);
+            assert_eq!(actual.len(), expected.len());
+            assert!(
+                actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| (a - b).abs() < 1e-6)
+            );
+        }
     }
 }

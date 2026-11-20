@@ -133,7 +133,12 @@ async fn set_stream(State(engine): State<SharedEngine>, request: Request) -> Res
             "false" | "0" => false,
             _ => anyhow::bail!("Invalid active flag"),
         };
-        Ok::<_, anyhow::Error>(engine.lock().unwrap().set_browser_stream(stream, active))
+        Ok::<_, anyhow::Error>(
+            tokio::task::spawn_blocking(move || {
+                engine.lock().unwrap().set_browser_stream(stream, active)
+            })
+            .await?,
+        )
     }
     .await;
     match result {
@@ -147,8 +152,10 @@ async fn set_stream(State(engine): State<SharedEngine>, request: Request) -> Res
     }
 }
 
-async fn info(State(engine): State<SharedEngine>) -> Json<Value> {
-    Json(engine.lock().unwrap().info())
+async fn info(State(engine): State<SharedEngine>) -> Result<Json<Value>, StatusCode> {
+    tokio::task::spawn_blocking(move || Json(engine.lock().unwrap().info()))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 pub async fn fields(request: Request) -> anyhow::Result<Vec<(String, String)>> {
@@ -266,10 +273,11 @@ pub fn router(engine: SharedEngine) -> Router {
         .max_payload(512 * 1024)
         .build_layer();
     let socket_engine = engine.clone();
+    let local_stats = engine.lock().unwrap().local_stats.clone();
     let latest = std::sync::Arc::new(std::sync::Mutex::new(None));
     io.ns("/test", async move |socket: SocketRef| {
         let engine = socket_engine.clone();
-        let mut statistics = engine.lock().unwrap().local_stats.subscribe();
+        let mut statistics = local_stats.subscribe();
         let id = socket.id;
         *latest.lock().unwrap() = Some(id);
         let (disconnect, mut stopped) = tokio::sync::watch::channel(false);
@@ -353,7 +361,7 @@ pub fn router(engine: SharedEngine) -> Router {
             get(|| async {
                 tokio::fs::read_to_string("edition.txt")
                     .await
-                    .unwrap_or_else(|_| "-".into())
+                    .unwrap_or_else(|_| "rust".into())
             }),
         )
         .route(
@@ -361,7 +369,7 @@ pub fn router(engine: SharedEngine) -> Router {
             get(|| async {
                 tokio::fs::read_to_string("version.txt")
                     .await
-                    .unwrap_or_else(|_| "Development".into())
+                    .unwrap_or_else(|_| concat!("v", env!("CARGO_PKG_VERSION")).into())
             }),
         )
         .route("/stream", post(set_stream))

@@ -300,6 +300,17 @@ impl Engine {
         }
     }
 
+    pub fn restore_model_settings(&mut self) {
+        for key in ["tran", "formantShift", "indexRatio", "protect"] {
+            if let Some(value) = self.stored_settings.get(key) {
+                let value = value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_owned);
+                let _ = self.update(key, &value);
+            }
+        }
+    }
+
     pub fn inference_paths(&self, slot: &Slot) -> Result<ModelPaths> {
         slot.inference_paths(self.use_onnx)
             .configured(self.pitch_detector.as_deref(), self.force_fp32)
@@ -431,20 +442,9 @@ impl Engine {
         let (samples, volume) = model
             .convert(audio, input_rate, output_rate, self.settings)
             .map_err(|error| ("Exception", format!("{error:#}")))?;
-        if self
-            .recorder
-            .as_ref()
-            .is_some_and(|recorder| recorder.rates() != (input_rate, output_rate))
-        {
-            drop(self.recorder.take());
-            self.recorder = Some(
-                Recorder::new((input_rate, output_rate))
-                    .map_err(|error| ("Exception", format!("{error:#}")))?,
-            );
-        }
         if let Some(recorder) = &mut self.recorder {
             recorder
-                .write(audio, &samples)
+                .write((input_rate, output_rate), audio, &samples)
                 .map_err(|error| ("Exception", format!("{error:#}")))?;
         }
         Ok(Converted {

@@ -22,13 +22,9 @@ impl Recorder {
         })
     }
 
-    pub fn rates(&self) -> (u32, u32) {
-        self.rates
-    }
-
-    pub fn write(&mut self, input: &[f32], output: &[f32]) -> Result<()> {
-        self.input.append(input)?;
-        self.output.append(output)?;
+    pub fn write(&mut self, rates: (u32, u32), input: &[f32], output: &[f32]) -> Result<()> {
+        self.input.append_at_rate(input, rates.0, self.rates.0)?;
+        self.output.append_at_rate(output, rates.1, self.rates.1)?;
         Ok(())
     }
 }
@@ -77,6 +73,14 @@ impl Wave {
         self.finish_header()?;
         self.file.seek(SeekFrom::End(0))?;
         Ok(())
+    }
+
+    fn append_at_rate(&mut self, samples: &[f32], source: u32, target: u32) -> Result<()> {
+        if source == target {
+            self.append(samples)
+        } else {
+            self.append(&crate::dsp::resample(samples, source, target))
+        }
     }
 
     fn finish_header(&mut self) -> io::Result<()> {

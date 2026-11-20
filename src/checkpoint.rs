@@ -105,9 +105,8 @@ impl Checkpoint {
         let mut archive = ZipArchive::new(file).context("Expected a PyTorch ZIP checkpoint")?;
         let root = archive
             .file_names()
-            .find_map(|name| name.strip_suffix("/data.pkl"))
-            .context("PyTorch archive is missing data.pkl")?
-            .to_owned();
+            .find_map(|name| name.ok()?.strip_suffix("/data.pkl").map(str::to_owned))
+            .context("PyTorch archive is missing data.pkl")?;
         if let Ok(mut member) = archive.by_name(&format!("{root}/byteorder")) {
             let mut order = String::new();
             member.by_ref().take(16).read_to_string(&mut order)?;

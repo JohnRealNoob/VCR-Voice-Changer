@@ -1,8 +1,8 @@
 [package]
 name = "vc-rust"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
-rust-version = "1.96"
+rust-version = "1.96.1"
 license = "MIT"
 
 [dependencies]
@@ -25,7 +25,7 @@ prost = "0.14"
 safetensors = "0.7"
 repugnant-pickle = "0.0.1"
 nom = "7"
-zip = { version = "4", default-features = false, features = ["deflate"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 serde_urlencoded = "0.7"
 tokio-util = { version = "0.7", features = ["io"] }
 ureq = { version = "3", features = ["json"] }
