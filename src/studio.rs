@@ -28,6 +28,21 @@ impl ThemeMode {
         }
     }
 
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+
+    pub fn from_str_lossy(value: &str) -> Self {
+        if value.eq_ignore_ascii_case("light") {
+            Self::Light
+        } else {
+            Self::Dark
+        }
+    }
+
     pub fn toggle(&mut self) {
         *self = match self {
             Self::Dark => Self::Light,
@@ -201,6 +216,10 @@ pub fn pill_button(
             Sense::hover()
         },
     );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    if enabled && response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
 
     let (fill, stroke, text_color) = match style {
         PillStyle::Primary => {
@@ -265,9 +284,59 @@ pub fn pill_button(
             .layout_no_wrap(label.to_owned(), font, text_color);
         let text_pos = rect.center() - text_galley.size() * 0.5;
         painter.galley(text_pos, text_galley, text_color);
+        if enabled && response.has_focus() {
+            let focus_color = if style == PillStyle::Active {
+                palette.ink
+            } else {
+                palette.accent
+            };
+            painter.rect_stroke(
+                rect.expand(2.0),
+                CornerRadius::same(22),
+                Stroke::new(2.0, focus_color),
+                StrokeKind::Outside,
+            );
+        }
     }
 
     response
+}
+
+pub fn paint_truncated_text(
+    painter: &egui::Painter,
+    pos: Pos2,
+    max_width: f32,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) {
+    let max_width = max_width.max(1.0);
+    let galley = painter.layout_no_wrap(text.to_owned(), font.clone(), color);
+    let clip = Rect::from_min_size(pos, Vec2::new(max_width, galley.size().y + 2.0));
+    let clipped = painter.with_clip_rect(clip);
+    if galley.size().x <= max_width {
+        clipped.galley(pos, galley, color);
+        return;
+    }
+
+    let boundaries: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let mut low = 0usize;
+    let mut high = boundaries.len();
+    let mut best = String::from("…");
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        let end = boundaries.get(mid).copied().unwrap_or(text.len());
+        let candidate = format!("{}…", &text[..end]);
+        let candidate_galley = painter.layout_no_wrap(candidate.clone(), font.clone(), color);
+        if candidate_galley.size().x <= max_width {
+            best = candidate;
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    let truncated = painter.layout_no_wrap(best, font, color);
+    clipped.galley(pos, truncated, color);
 }
 
 pub fn badge(ui: &mut Ui, palette: &Palette, text: &str, fg: Color32) {
@@ -409,10 +478,12 @@ pub fn paint_sparkline(ui: &mut Ui, palette: &Palette, samples: &[f32], budget_m
     if budget_ms > 0.0 {
         let frac = (budget_ms / max_ms).clamp(0.0, 1.0);
         let y = plot.bottom() - frac * plot.height();
-        painter.line_segment(
-            [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
-            Stroke::new(1.0, palette.line),
-        );
+        painter.extend(Shape::dashed_line(
+            &[Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
+            Stroke::new(1.0, palette.warning.gamma_multiply(0.8)),
+            4.0,
+            3.0,
+        ));
     }
 
     if samples.len() < 2 {
@@ -423,6 +494,16 @@ pub fn paint_sparkline(ui: &mut Ui, palette: &Palette, samples: &[f32], budget_m
         );
         painter.galley(rect.center() - text.size() * 0.5, text, palette.muted);
         return;
+    }
+
+    if budget_ms > 0.0 {
+        painter.text(
+            plot.right_top(),
+            egui::Align2::RIGHT_TOP,
+            format!("budget {budget_ms:.0} ms"),
+            FontId::proportional(10.0),
+            palette.muted,
+        );
     }
 
     let count = samples.len();
@@ -530,11 +611,15 @@ fn load_portrait_texture(ctx: &egui::Context, path: &Path) -> Option<TextureHand
     ))
 }
 
-pub fn format_db(volume: f32) -> String {
+pub fn volume_to_db(volume: f32) -> f32 {
     if volume <= 0.0 || !volume.is_finite() {
-        "-90 dB".into()
+        -90.0
     } else {
-        let db = (20.0 * volume.max(1e-5).log10()).clamp(-90.0, 0.0);
-        format!("{db:.0} dB")
+        (20.0 * volume.max(1e-5).log10()).clamp(-90.0, 0.0)
     }
+}
+
+pub fn format_db(volume: f32) -> String {
+    let db = volume_to_db(volume);
+    format!("{db:.0} dB")
 }

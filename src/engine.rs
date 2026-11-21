@@ -136,6 +136,8 @@ pub struct Engine {
     pub pitch_detector: Option<String>,
     pub force_fp32: bool,
     pub disable_jit: bool,
+    pub ui_theme: String,
+    pub ui_library_sort: String,
     pub sample_models: Vec<Value>,
     pub gpus: Vec<Value>,
     pub local_stats: tokio::sync::broadcast::Sender<Stats>,
@@ -170,6 +172,8 @@ impl Default for Engine {
             pitch_detector: None,
             force_fp32: false,
             disable_jit: false,
+            ui_theme: "dark".to_owned(),
+            ui_library_sort: "slot".to_owned(),
             sample_models: Vec::new(),
             gpus: vec![if backend == Backend::CoreMl {
                 json!({"id": -1, "name": "CoreML", "backend": "mps"})
@@ -287,6 +291,7 @@ impl Engine {
             "protect": self.settings.protect, "silenceFront": u8::from(self.settings.silence_front),
             "forceFp32": u8::from(self.force_fp32), "disableJit": u8::from(self.disable_jit),
             "f0Detector": self.pitch_detector,
+            "uiTheme": self.ui_theme, "uiLibrarySort": self.ui_library_sort,
             "inputDeviceName": self.server_audio.input_name,
             "outputDeviceName": self.server_audio.output_name,
             "monitorDeviceName": self.server_audio.monitor_name,
@@ -544,6 +549,14 @@ impl Engine {
                 ModelPaths::default().configured(Some(value), false)?;
                 self.pitch_detector = Some(value.to_owned());
             }
+            "uiTheme" => {
+                ensure!(matches!(value, "dark" | "light"), "Invalid UI theme");
+                self.ui_theme = value.to_owned();
+            }
+            "uiLibrarySort" => {
+                ensure!(matches!(value, "slot" | "name"), "Invalid library sort");
+                self.ui_library_sort = value.to_owned();
+            }
             "recordIO" => self.set_recording(flag(value)?)?,
             "version" => {}
             _ => self.server_audio.update(key, value)?,
@@ -730,6 +743,38 @@ mod tests {
             assert_eq!(engine.settings.transpose, 0);
             assert!(engine.settings.silence_front);
             assert!(engine.settings_path.is_file());
+            Ok(())
+        })();
+        std::fs::remove_dir_all(&dir).ok();
+        result
+    }
+
+    #[test]
+    fn persists_ui_theme_and_library_sort_across_restore_and_reset() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("vc-rust-uiprefs-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir)?;
+        let result = (|| {
+            let engine = Engine {
+                model_root: dir.join("models"),
+                settings_path: dir.join("stored_setting.json"),
+                ui_theme: "light".into(),
+                ui_library_sort: "name".into(),
+                ..Engine::default()
+            };
+            engine.save_settings()?;
+
+            let mut restored = Engine {
+                model_root: dir.join("models"),
+                settings_path: dir.join("stored_setting.json"),
+                ..Engine::default()
+            };
+            restored.restore();
+            assert_eq!(restored.ui_theme, "light");
+            assert_eq!(restored.ui_library_sort, "name");
+
+            restored.reset_settings()?;
+            assert_eq!(restored.ui_theme, "light");
+            assert_eq!(restored.ui_library_sort, "name");
             Ok(())
         })();
         std::fs::remove_dir_all(&dir).ok();

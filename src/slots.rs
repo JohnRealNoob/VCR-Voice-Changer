@@ -184,6 +184,16 @@ impl Slot {
         fs::create_dir(&stage.payload)?;
         Ok(stage)
     }
+
+    pub fn remove(root: &Path, index: u32) -> Result<()> {
+        ensure!(index < SLOT_COUNT, "Invalid model slot");
+        let dir = root.join(index.to_string());
+        ensure!(!is_redirect(&dir)?, "Invalid slot directory");
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
+        }
+        Ok(())
+    }
 }
 
 pub struct Staging {

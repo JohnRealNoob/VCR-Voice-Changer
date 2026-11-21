@@ -541,23 +541,57 @@ pub fn install_local(
     }
 }
 
-pub fn install_sample(
+pub fn install_sample_into(
     engine: &SharedEngine,
-    index: u32,
+    target: Option<u32>,
     id: &str,
     use_index: bool,
     backend: Backend,
 ) -> Result<()> {
-    let (root, assets) = {
+    let (root, index, assets) = {
         let state = engine.lock().unwrap();
+        let root = state.model_root.clone();
+        let index = match target {
+            Some(index) => index,
+            None => (0..SLOT_COUNT)
+                .find(|index| {
+                    !state.slots.contains_key(index) && !root.join(index.to_string()).exists()
+                })
+                .context("The Voice Library has no empty slots")?,
+        };
         (
-            state.model_root.clone(),
+            root,
+            index,
             state.paths.clone().unwrap_or_default(),
         )
     };
     let stage = Slot::prepare(&root, index, &assets)?;
     let slot = samples::stage(&stage, id, use_index)?;
     activate_install(engine, stage, slot, index, backend)
+}
+
+pub fn delete_slot(engine: &SharedEngine, index: u32) -> Result<()> {
+    let (root, was_selected) = {
+        let state = engine.lock().unwrap();
+        ensure!(
+            !state.local,
+            "Stop conversion before deleting a voice slot"
+        );
+        let slot = state
+            .slots
+            .get(&index)
+            .with_context(|| format!("Slot {index} is empty"))?;
+        ensure!(slot.stored, "Only saved library slots can be deleted");
+        (state.model_root.clone(), state.selected_slot == Some(index))
+    };
+    Slot::remove(&root, index)?;
+    let mut state = engine.lock().unwrap();
+    state.slots.remove(&index);
+    if was_selected {
+        state.unload();
+        state.save_settings_overrides([("modelSlotIndex", json!(-1))])?;
+    }
+    Ok(())
 }
 
 fn activate_install(
@@ -1084,6 +1118,50 @@ mod tests {
             assert!(stored[&0].paths.voice.is_file());
             assert_eq!(stored[&0].info["iconFile"], "Portrait.png");
             assert!(image::open(directory.join("model_dir/0/Portrait.png")).is_ok());
+            Ok(())
+        })();
+        fs::remove_dir_all(directory).ok();
+        result
+    }
+
+    #[test]
+    fn delete_slot_removes_directory_and_unloads_active_slot() -> Result<()> {
+        let directory = std::env::temp_dir().join(format!("vc-rust-delete-{}", Uuid::new_v4()));
+        fs::create_dir(&directory)?;
+        let result = (|| {
+            let mut state = crate::engine::Engine::default();
+            state.model_root = directory.join("model_dir");
+            let paths = ModelPaths {
+                voice: directory.join("Voice.safetensors"),
+                contentvec: directory.join("missing-contentvec.onnx"),
+                ..ModelPaths::default()
+            };
+            Checkpoint {
+                metadata: [(
+                    "config".to_owned(),
+                    json!([
+                        1, 1, 2, 2, 2, 1, 1, 3, 0, "1", [3], [[1, 3, 5]], [10, 4, 8],
+                        8, [16, 8, 16], 1, 2, 32000
+                    ]),
+                )]
+                .into(),
+                weights: Default::default(),
+            }
+            .save(&paths.voice)?;
+            let engine = SharedEngine::new(Mutex::new(std::mem::take(&mut state)));
+            install_local(&engine, None, &paths, None)?;
+            assert!(directory.join("model_dir/0").is_dir());
+
+            {
+                let mut guard = engine.lock().unwrap();
+                guard.selected_slot = Some(0);
+            }
+            delete_slot(&engine, 0)?;
+
+            let guard = engine.lock().unwrap();
+            assert!(!guard.slots.contains_key(&0));
+            assert_eq!(guard.selected_slot, None);
+            assert!(!directory.join("model_dir/0").exists());
             Ok(())
         })();
         fs::remove_dir_all(directory).ok();
