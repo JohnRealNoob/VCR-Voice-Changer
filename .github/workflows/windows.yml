@@ -2,6 +2,10 @@ name: Build and package
 
 on:
   push:
+    branches:
+      - main
+    tags:
+      - "v*"
   pull_request:
 
 permissions:
@@ -58,7 +62,7 @@ jobs:
 
   publish-colab-linux:
     needs: build
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -79,4 +83,33 @@ jobs:
               --title "Colab Linux Server (Latest)" \
               --notes "Pre-built Linux x86_64 vc-rust binary for Google Colab GPU inference." \
               --prerelease
+          fi
+
+  publish-release:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: artifacts
+      - name: Package and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir -p release
+          (cd artifacts/vc-rust-windows-x64 && zip -r ../../release/vc-rust-windows-x64.zip .)
+          cp artifacts/vc-rust-linux-x64/vc-rust release/vc-rust-linux-x64
+          tar -czf release/vc-rust-linux-x64.tar.gz -C artifacts/vc-rust-linux-x64 .
+          tar -czf release/vc-rust-macos-x64.tar.gz -C artifacts/vc-rust-macos-x64 .
+          tar -czf release/vc-rust-macos-arm64.tar.gz -C artifacts/vc-rust-macos-arm64 .
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/* --clobber
+          else
+            gh release create "$TAG" release/* \
+              --title "VC-RUST $TAG" \
+              --generate-notes
           fi
