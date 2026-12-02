@@ -10,8 +10,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
+    colab::ColabSession,
     dsp::rms,
-    model::{Backend, ConversionSettings, Model},
+    model::{Backend, ColabGpu, ConversionSettings, Model},
     recording::Recorder,
     slots::{self, SLOT_COUNT, Slot},
 };
@@ -146,6 +147,7 @@ pub struct Engine {
     recorder: Option<Recorder>,
     stored_settings: serde_json::Map<String, Value>,
     model: Option<Model>,
+    colab: Option<ColabSession>,
     browser: Option<(Uuid, Instant)>,
     source: Option<Source>,
 }
@@ -186,6 +188,7 @@ impl Default for Engine {
             recorder: None,
             stored_settings: serde_json::Map::new(),
             model: None,
+            colab: None,
             browser: None,
             source: None,
         }
@@ -201,7 +204,7 @@ pub enum Stats {
 impl Engine {
     pub fn set_startup_backend(&mut self, backend: Backend) {
         self.backend = backend;
-        if matches!(backend, Backend::Cuda(_))
+        if matches!(backend, Backend::Cuda(_) | Backend::Colab(_))
             && !self.stored_settings.contains_key("serverReadChunkSize")
         {
             self.chunk_size = 96;
@@ -263,6 +266,9 @@ impl Engine {
             Some("DirectML") => Backend::DirectMl(gpu.max(0)),
             Some("ROCm") => Backend::Rocm(gpu.max(0)),
             Some("CoreML" | "MPS") if Backend::coreml_available() => Backend::CoreMl,
+            Some(name) if ColabGpu::parse(name).is_some() => {
+                Backend::Colab(ColabGpu::parse(name).unwrap())
+            }
             None if gpu >= 0 => Backend::available_gpu().unwrap_or_default().device(gpu),
             None => self.backend,
             _ => Backend::Cpu,
@@ -312,9 +318,26 @@ impl Engine {
 
     pub fn unload(&mut self) {
         self.model = None;
+        self.disconnect_colab();
         self.paths = None;
         self.selected_slot = None;
         self.source = None;
+    }
+
+    pub fn disconnect_colab(&mut self) {
+        if let Some(mut session) = self.colab.take() {
+            session.disconnect();
+        }
+    }
+
+    pub fn set_colab_session(&mut self, session: Option<ColabSession>) {
+        self.disconnect_colab();
+        self.colab = session;
+        self.source = None;
+    }
+
+    pub fn colab_connected(&self) -> bool {
+        self.colab.is_some()
     }
 
     pub fn reset_settings(&mut self) -> Result<()> {
@@ -400,6 +423,7 @@ impl Engine {
         model: Model,
         slot: Option<u32>,
     ) {
+        self.disconnect_colab();
         self.model = Some(model);
         self.paths = Some(paths);
         self.backend = backend;
@@ -407,8 +431,19 @@ impl Engine {
         self.source = None;
     }
 
+    pub fn change_colab_model(&mut self, paths: ModelPaths, backend: Backend, slot: Option<u32>) {
+        self.disconnect_colab();
+        self.model = None;
+        self.paths = Some(paths);
+        self.backend = backend;
+        self.selected_slot = slot;
+        self.source = None;
+    }
+
     pub fn ready(&self) -> bool {
-        self.pass_through || self.model.is_some()
+        self.pass_through
+            || self.model.is_some()
+            || (self.backend.is_colab() && self.paths.is_some())
     }
 
     pub fn reset_stream(&mut self) {
@@ -429,6 +464,9 @@ impl Engine {
             );
             ensure!(self.ready(), "Load an RVC model or enable pass-through");
             self.browser = None;
+        } else {
+            // Strictly disconnect Colab whenever live conversion stops.
+            self.disconnect_colab();
         }
         self.local = active;
         self.source = None;
@@ -489,6 +527,9 @@ impl Engine {
             if let Some(model) = &mut self.model {
                 model.reset();
             }
+            if let Some(colab) = &mut self.colab {
+                colab.reset();
+            }
             self.source = Some(source);
         }
         let (input_rate, output_rate) = rates.unwrap_or((self.input_rate, self.output_rate));
@@ -505,13 +546,23 @@ impl Engine {
                 performance: [0.0; 3],
             });
         }
-        let model = self.model.as_mut().ok_or((
-            "VoiceChangerIsNotSelectedException",
-            "Voice changer is not selected.".into(),
-        ))?;
-        let (samples, volume) = model
-            .convert(audio, input_rate, output_rate, self.settings)
-            .map_err(|error| ("Exception", format!("{error:#}")))?;
+        let (samples, volume) = if self.backend.is_colab() {
+            let colab = self.colab.as_mut().ok_or((
+                "ColabNotConnectedException",
+                "Colab GPU session is not connected.".into(),
+            ))?;
+            colab
+                .convert(audio, input_rate, output_rate, self.settings)
+                .map_err(|error| ("Exception", format!("{error:#}")))?
+        } else {
+            let model = self.model.as_mut().ok_or((
+                "VoiceChangerIsNotSelectedException",
+                "Voice changer is not selected.".into(),
+            ))?;
+            model
+                .convert(audio, input_rate, output_rate, self.settings)
+                .map_err(|error| ("Exception", format!("{error:#}")))?
+        };
         if let Some(recorder) = &mut self.recorder {
             recorder
                 .write((input_rate, output_rate), audio, &samples)
@@ -580,7 +631,7 @@ impl Engine {
             "serverAudioStated": u8::from(self.local),
             "serverAudioInputDevices": self.server_audio.input_devices, "serverAudioOutputDevices": self.server_audio.output_devices,
             "gpus": self.gpus,
-            "gpu": self.backend.gpu(), "backend": self.backend.name(),
+            "gpu": self.backend.gpu(), "backend": self.backend.name(), "colabConnected": self.colab_connected(),
             "forceFp32": u8::from(self.force_fp32), "disableJit": u8::from(self.disable_jit),
             "f0Detector": self.pitch_detector.as_deref().or_else(|| self.model.as_ref().and_then(Model::pitch_name)).unwrap_or_else(|| startup_pitch_name()),
             "voiceChangerParams": {"model_dir": "/model_dir"},

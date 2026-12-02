@@ -116,6 +116,31 @@ pub fn select_model_with_backend(
         engine.lock().unwrap().slots.insert(index, slot.clone());
     }
     let paths = engine.lock().unwrap().inference_paths(&slot)?;
+    if backend.is_colab() {
+        ensure!(
+            paths.voice.is_file(),
+            "Voice model file not found: {}",
+            paths.voice.display()
+        );
+        let mut state = engine.lock().unwrap();
+        let previous = state.settings;
+        state.apply_defaults(&slot);
+        if persist
+            && let Err(error) = state.save_settings_overrides([
+                (
+                    "modelSlotIndex",
+                    json!(if slot.stored { i64::from(index) } else { -1 }),
+                ),
+                ("backend", json!(backend.name())),
+                ("gpu", json!(backend.gpu())),
+            ])
+        {
+            state.settings = previous;
+            return Err(error);
+        }
+        state.change_colab_model(paths, backend, Some(index));
+        return Ok(());
+    }
     let model = paths.open(backend)?;
     let mut state = engine.lock().unwrap();
     let previous = state.settings;
@@ -239,6 +264,36 @@ fn apply_reconfiguration(
         .as_ref()
         .map(|slot| slot.inference_paths(use_onnx))
         .or_else(|| direct.clone());
+    if backend.is_colab() {
+        let configured = target
+            .map(|paths| {
+                ensure!(
+                    paths.voice.is_file(),
+                    "Voice model file not found: {}",
+                    paths.voice.display()
+                );
+                paths.configured(pitch.as_deref(), force_fp32)
+            })
+            .transpose()?;
+        let mut state = engine.lock().unwrap();
+        state.save_settings_overrides([
+            ("backend", json!(backend.name())),
+            ("gpu", json!(backend.gpu())),
+            ("f0Detector", json!(pitch)),
+            ("forceFp32", json!(u8::from(force_fp32))),
+            ("useONNX", json!(u8::from(use_onnx))),
+        ])?;
+        state.backend = backend;
+        state.pitch_detector = pitch;
+        state.force_fp32 = force_fp32;
+        state.use_onnx = use_onnx;
+        if let Some(paths) = configured {
+            state.change_colab_model(paths, backend, selected);
+        } else {
+            state.disconnect_colab();
+        }
+        return Ok(());
+    }
     let model = target
         .map(|paths| {
             let configured = paths.configured(pitch.as_deref(), force_fp32)?;
@@ -559,11 +614,7 @@ pub fn install_sample_into(
                 })
                 .context("The Voice Library has no empty slots")?,
         };
-        (
-            root,
-            index,
-            state.paths.clone().unwrap_or_default(),
-        )
+        (root, index, state.paths.clone().unwrap_or_default())
     };
     let stage = Slot::prepare(&root, index, &assets)?;
     let slot = samples::stage(&stage, id, use_index)?;
@@ -573,10 +624,7 @@ pub fn install_sample_into(
 pub fn delete_slot(engine: &SharedEngine, index: u32) -> Result<()> {
     let (root, was_selected) = {
         let state = engine.lock().unwrap();
-        ensure!(
-            !state.local,
-            "Stop conversion before deleting a voice slot"
-        );
+        ensure!(!state.local, "Stop conversion before deleting a voice slot");
         let slot = state
             .slots
             .get(&index)
@@ -605,6 +653,25 @@ fn activate_install(
         ensure_exported(&mut slot)?;
     }
     let paths = engine.lock().unwrap().inference_paths(&slot)?;
+    if backend.is_colab() {
+        ensure!(
+            paths.voice.is_file(),
+            "Voice model file not found: {}",
+            paths.voice.display()
+        );
+        let slot = stage.commit(slot)?;
+        let mut state = engine.lock().unwrap();
+        let paths = state.inference_paths(&slot)?;
+        state.apply_defaults(&slot);
+        state.slots.insert(index, slot);
+        state.change_colab_model(paths, backend, Some(index));
+        state.save_settings().with_context(|| {
+            format!(
+                "Slot {index} was installed and loaded, but startup settings could not be saved"
+            )
+        })?;
+        return Ok(());
+    }
     let model = paths.open(backend)?;
     let slot = stage.commit(slot)?;
     let mut state = engine.lock().unwrap();
@@ -1140,8 +1207,24 @@ mod tests {
                 metadata: [(
                     "config".to_owned(),
                     json!([
-                        1, 1, 2, 2, 2, 1, 1, 3, 0, "1", [3], [[1, 3, 5]], [10, 4, 8],
-                        8, [16, 8, 16], 1, 2, 32000
+                        1,
+                        1,
+                        2,
+                        2,
+                        2,
+                        1,
+                        1,
+                        3,
+                        0,
+                        "1",
+                        [3],
+                        [[1, 3, 5]],
+                        [10, 4, 8],
+                        8,
+                        [16, 8, 16],
+                        1,
+                        2,
+                        32000
                     ]),
                 )]
                 .into(),

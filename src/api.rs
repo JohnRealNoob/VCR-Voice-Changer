@@ -2,6 +2,7 @@ use std::{
     io,
     net::SocketAddr,
     path::Path,
+    sync::atomic::{AtomicI64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -41,6 +42,20 @@ struct AudioResponse {
 }
 
 static AUDIO_QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static LAST_ACTIVITY_MS: AtomicI64 = AtomicI64::new(0);
+
+fn touch_activity() {
+    LAST_ACTIVITY_MS.store(time_ms(), Ordering::Relaxed);
+}
+
+fn idle_seconds() -> u64 {
+    let last = LAST_ACTIVITY_MS.load(Ordering::Relaxed);
+    if last <= 0 {
+        return 0;
+    }
+    let elapsed_ms = (time_ms() - last).max(0) as u64;
+    elapsed_ms / 1000
+}
 
 fn time_ms() -> i64 {
     SystemTime::now()
@@ -98,6 +113,7 @@ fn msgpack(value: &impl Serialize) -> Response {
 }
 
 async fn rest_audio(State(engine): State<SharedEngine>, bytes: Bytes) -> Response {
+    touch_activity();
     let received = time_ms();
     let Ok(AudioRequest(timestamp, audio, stream)) = rmp_serde::from_slice(&bytes) else {
         return msgpack(&json!({"error": true, "timestamp": 0, "details": {
@@ -378,6 +394,10 @@ pub fn router(engine: SharedEngine) -> Router {
                     .await
                     .unwrap_or_else(|_| concat!("v", env!("CARGO_PKG_VERSION")).into())
             }),
+        )
+        .route(
+            "/api/idle",
+            get(|| async { Json(json!({"idleSeconds": idle_seconds()})) }),
         )
         .route("/stream", post(set_stream))
         .route("/test", post(rest_audio))

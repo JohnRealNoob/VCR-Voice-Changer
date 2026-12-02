@@ -17,7 +17,7 @@ use eframe::egui::{
 use crate::{
     audio::{self, LiveAudio},
     engine::{Engine, ModelPaths, SharedEngine},
-    model::{Backend, ConversionSettings},
+    model::{Backend, ColabGpu, ConversionSettings},
     studio::{self, Palette, PillStyle, PortraitCache, ThemeMode},
 };
 
@@ -191,16 +191,15 @@ impl LibrarySnapshot {
                     name,
                     description: info["description"].as_str().unwrap_or_default().to_owned(),
                     credit: info["credit"].as_str().unwrap_or_default().to_owned(),
-                    terms_url: info["termsOfUseUrl"].as_str().unwrap_or_default().to_owned(),
+                    terms_url: info["termsOfUseUrl"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
                     model_type,
                     version: info["version"].as_str().unwrap_or("v2").to_owned(),
                     is_onnx: crate::slots::is_onnx(&slot.paths.voice),
                     has_exported_onnx: exported,
-                    has_index: slot
-                        .paths
-                        .index
-                        .as_ref()
-                        .is_some_and(|path| path.is_file()),
+                    has_index: slot.paths.index.as_ref().is_some_and(|path| path.is_file()),
                     f0: info["f0"].as_bool().unwrap_or(true),
                     sampling_rate: info["samplingRate"].as_u64().unwrap_or(48_000) as u32,
                     embedder: info["embedder"]
@@ -273,6 +272,12 @@ struct EditDraft {
     terms_url: String,
     speakers: Vec<(String, String)>,
     validation_error: Option<String>,
+}
+
+struct ColabConnectTask {
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    status: Arc<Mutex<String>>,
+    rx: Receiver<anyhow::Result<crate::colab::ColabSession>>,
 }
 
 struct Desktop {
@@ -357,6 +362,7 @@ struct Desktop {
     merge_target_slot: u32,
     merge_confirm_overwrite: Option<u32>,
     server_info_cache: String,
+    colab_connecting: Option<ColabConnectTask>,
 }
 
 impl Desktop {
@@ -507,6 +513,7 @@ impl Desktop {
             merge_target_slot: 0,
             merge_confirm_overwrite: None,
             server_info_cache: info_json,
+            colab_connecting: None,
         };
         app.init_devices(&audio);
         app
@@ -718,7 +725,8 @@ impl Desktop {
             if self.portaudio_dirty {
                 let enabled = state.server_audio.enabled;
                 self.portaudio_audio.input_gain = self.portaudio_audio.input_gain.clamp(0.0, 10.0);
-                self.portaudio_audio.output_gain = self.portaudio_audio.output_gain.clamp(0.0, 10.0);
+                self.portaudio_audio.output_gain =
+                    self.portaudio_audio.output_gain.clamp(0.0, 10.0);
                 self.portaudio_audio.monitor_gain =
                     self.portaudio_audio.monitor_gain.clamp(0.0, 10.0);
                 state.server_audio = self.portaudio_audio.clone();
@@ -946,6 +954,54 @@ impl Desktop {
         }
     }
 
+    fn poll_colab_connect(&mut self, ctx: &egui::Context) {
+        let Some(task) = &self.colab_connecting else {
+            return;
+        };
+        if let Ok(msg) = task.status.lock()
+            && !msg.is_empty()
+        {
+            self.status = Some(msg.clone());
+        }
+        match task.rx.try_recv() {
+            Ok(Ok(mut session)) => {
+                let cancelled = task.cancel.load(std::sync::atomic::Ordering::Acquire);
+                self.colab_connecting = None;
+                if cancelled {
+                    session.disconnect();
+                    self.status = Some("Colab connection cancelled (0 CU/hr)".into());
+                    return;
+                }
+                let gpu_flag = session.gpu().cli_flag();
+                self.engine.lock().unwrap().set_colab_session(Some(session));
+                match self.start_live_audio() {
+                    Ok(()) => {
+                        self.error = None;
+                        self.status = Some(format!("Live on Colab {gpu_flag} GPU"));
+                    }
+                    Err(error) => {
+                        self.engine.lock().unwrap().disconnect_colab();
+                        self.error = Some(format!("{error:#}"));
+                        self.status = None;
+                    }
+                }
+            }
+            Ok(Err(error)) => {
+                self.colab_connecting = None;
+                self.error = Some(format!("{error:#}"));
+                self.status = None;
+            }
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.colab_connecting = None;
+                self.error = Some("Colab connection worker stopped unexpectedly.".into());
+                self.status = None;
+            }
+        }
+    }
+
     fn poll_live_meter(&mut self) {
         let Some(live) = &self.live else {
             return;
@@ -979,6 +1035,61 @@ impl Desktop {
     }
 
     fn start(&mut self) -> anyhow::Result<()> {
+        self.flush_pending(true);
+        if let Some(gpu) = self.backend.colab_gpu()
+            && !self.pass_through
+        {
+            if self.colab_connecting.is_some() {
+                return Ok(());
+            }
+            let (paths, pitch_detector, settings, rates) = {
+                let state = self.engine.lock().unwrap();
+                let paths = state
+                    .paths
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("Select a voice model before starting Colab"))?;
+                (
+                    paths,
+                    state.pitch_detector.clone(),
+                    state.settings,
+                    (state.input_rate, state.output_rate),
+                )
+            };
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let status = Arc::new(Mutex::new(format!(
+                "Connecting to Colab {} GPU...",
+                gpu.cli_flag()
+            )));
+            let (tx, rx) = mpsc::channel();
+            let cancel_bg = cancel.clone();
+            let status_bg = status.clone();
+            std::thread::Builder::new()
+                .name("colab-connect".into())
+                .spawn(move || {
+                    let result = crate::colab::ColabSession::connect(
+                        gpu,
+                        &paths,
+                        pitch_detector.as_deref(),
+                        settings,
+                        rates,
+                        &cancel_bg,
+                        |msg| {
+                            if let Ok(mut guard) = status_bg.lock() {
+                                *guard = msg.to_owned();
+                            }
+                        },
+                    );
+                    let _ = tx.send(result);
+                })?;
+            self.error = None;
+            self.status = Some(format!("Connecting to Colab {} GPU...", gpu.cli_flag()));
+            self.colab_connecting = Some(ColabConnectTask { cancel, status, rx });
+            return Ok(());
+        }
+        self.start_live_audio()
+    }
+
+    fn start_live_audio(&mut self) -> anyhow::Result<()> {
         self.flush_pending(true);
         self.sparkline.clear();
         self.last_meter_sequence = 0;
@@ -1021,18 +1132,31 @@ impl Desktop {
     }
 
     fn stop_conversion(&mut self) {
+        if let Some(task) = self.colab_connecting.take() {
+            task.cancel
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.status = Some("Cancelling Colab connection...".into());
+        }
+        let was_colab = self.backend.is_colab() && self.live.is_some();
         self.live = None;
+        self.engine.lock().unwrap().disconnect_colab();
         self.server_local = false;
         self.live_volume = 0.0;
         self.live_processing_ms = 0.0;
+        if was_colab {
+            self.status = Some("Colab GPU disconnected (0 CU/hr)".into());
+        }
     }
 
     fn model_idle(&self) -> bool {
-        self.loading.is_none() && self.live.is_none() && !self.server_local
+        self.loading.is_none()
+            && self.colab_connecting.is_none()
+            && self.live.is_none()
+            && !self.server_local
     }
 
     fn converting(&self) -> bool {
-        self.live.is_some() || self.server_local
+        self.live.is_some() || self.server_local || self.colab_connecting.is_some()
     }
 
     fn first_empty_slot(&self) -> u32 {
@@ -1245,7 +1369,12 @@ impl Desktop {
         self.modal = Some(Modal::ManageModels(ManageScreen::Upload(slot)));
     }
 
-    fn render_voice_library_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, palette: &Palette) {
+    fn render_voice_library_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: &Palette,
+    ) {
         studio::card_frame(palette, false).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
@@ -1662,9 +1791,16 @@ impl Desktop {
                     } else {
                         ("Idle", palette.muted)
                     };
-                    ui.label(RichText::new(status_text).size(12.5).color(dot_color).strong());
-                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
-                    ui.painter().circle_filled(dot_rect.center(), 4.5, dot_color);
+                    ui.label(
+                        RichText::new(status_text)
+                            .size(12.5)
+                            .color(dot_color)
+                            .strong(),
+                    );
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                    ui.painter()
+                        .circle_filled(dot_rect.center(), 4.5, dot_color);
                 });
             });
             ui.add_space(10.0);
@@ -1743,7 +1879,11 @@ impl Desktop {
                 }
                 if is_safe_http_url(&slot.terms_url)
                     && ui
-                        .link(RichText::new("terms of use").size(12.0).color(palette.accent))
+                        .link(
+                            RichText::new("terms of use")
+                                .size(12.0)
+                                .color(palette.accent),
+                        )
                         .clicked()
                 {
                     ctx.open_url(egui::OpenUrl::new_tab(&slot.terms_url));
@@ -1760,9 +1900,7 @@ impl Desktop {
             self.chunk_size as f32 * 128.0 / 48.0
         };
         let latency_ms = if self.live.is_some() {
-            self.live_block_ms
-                + self.controls.overlap_seconds * 1000.0
-                + self.live_buffer_ms
+            self.live_block_ms + self.controls.overlap_seconds * 1000.0 + self.live_buffer_ms
         } else {
             block_est_ms + self.controls.overlap_seconds * 1000.0
         };
@@ -1915,12 +2053,32 @@ impl Desktop {
                 .strong()
                 .color(palette.ink),
         );
+        if let Some(gpu) = self.backend.colab_gpu() {
+            let (label, color) = if self.colab_connecting.is_some() {
+                (
+                    format!("Colab {} GPU: Connecting...", gpu.cli_flag()),
+                    palette.warning,
+                )
+            } else if self.live.is_some() && !self.pass_through {
+                (
+                    format!("Colab {} GPU: Connected (billing active)", gpu.cli_flag()),
+                    palette.live,
+                )
+            } else {
+                (
+                    format!("Colab {} GPU: Disconnected (0 CU/hr)", gpu.cli_flag()),
+                    palette.muted,
+                )
+            };
+            ui.label(RichText::new(label).size(12.0).color(color));
+        }
         ui.add_space(6.0);
 
         // Transport pills
         ui.horizontal_wrapped(|ui| {
-            let can_start =
-                !self.converting() && self.loading.is_none() && (self.model_ready || self.pass_through);
+            let can_start = !self.converting()
+                && self.loading.is_none()
+                && (self.model_ready || self.pass_through);
             let start_help = if self.converting() {
                 "Live conversion is already running."
             } else if self.loading.is_some() {
@@ -1938,15 +2096,20 @@ impl Desktop {
             {
                 self.error = self.start().err().map(|error| format!("{error:#}"));
             }
+            let stop_label = if self.colab_connecting.is_some() {
+                "Cancel"
+            } else {
+                "Stop"
+            };
             if setting_help(
                 studio::pill_button(
                     ui,
                     palette,
-                    "Stop",
+                    stop_label,
                     PillStyle::Danger,
-                    self.live.is_some(),
+                    self.live.is_some() || self.colab_connecting.is_some(),
                 ),
-                "Stop live voice conversion (Ctrl+Space).",
+                "Stop live voice conversion and strictly disconnect Colab GPU (Ctrl+Space).",
             )
             .clicked()
             {
@@ -2653,6 +2816,9 @@ impl Desktop {
         if cfg!(target_os = "macos") {
             push_unique(&mut list, Backend::CoreMl);
         }
+        for gpu in ColabGpu::ALL {
+            push_unique(&mut list, Backend::Colab(gpu));
+        }
         push_unique(&mut list, self.backend);
         list
     }
@@ -2661,6 +2827,7 @@ impl Desktop {
         match backend {
             Backend::Cpu => "CPU (-1)".into(),
             Backend::CoreMl => "CoreML".into(),
+            Backend::Colab(gpu) => gpu.label().into(),
             Backend::Cuda(id) | Backend::DirectMl(id) | Backend::Rocm(id) => {
                 if let Some((_, name, _)) = self.library.gpus.iter().find(|(gid, _, _)| *gid == id)
                 {
@@ -2710,7 +2877,8 @@ impl Desktop {
             .show(ctx, |ui| {
                 let screen = ctx.input(|i| i.content_rect());
                 let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
-                ui.painter().rect_filled(rect, CornerRadius::ZERO, palette.backdrop);
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::ZERO, palette.backdrop);
                 if backdrop_dismissible && resp.clicked() {
                     self.sample_confirm_overwrite = None;
                     self.modal = None;
@@ -3061,7 +3229,10 @@ impl Desktop {
                     }
                     let target_text = match slot_id {
                         Some(id) => format!("Install into slot #{id}"),
-                        None => format!("Install into next empty slot (#{})", self.first_empty_slot()),
+                        None => format!(
+                            "Install into next empty slot (#{})",
+                            self.first_empty_slot()
+                        ),
                     };
                     ui.label(RichText::new(target_text).strong().color(palette.ink));
                     setting_help(
@@ -3234,7 +3405,12 @@ impl Desktop {
                                                     .color(palette.ink),
                                             );
                                             if !sample.lang.is_empty() {
-                                                studio::badge(ui, palette, &sample.lang, palette.muted);
+                                                studio::badge(
+                                                    ui,
+                                                    palette,
+                                                    &sample.lang,
+                                                    palette.muted,
+                                                );
                                             }
                                             studio::badge(
                                                 ui,
@@ -3255,26 +3431,24 @@ impl Desktop {
                                                 )
                                                 .clicked()
                                         {
-                                            ui.ctx()
-                                                .open_url(egui::OpenUrl::new_tab(&sample.terms_url));
+                                            ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                                &sample.terms_url,
+                                            ));
                                         }
                                     });
-                                    ui.with_layout(
-                                        Layout::right_to_left(Align::Center),
-                                        |ui| {
-                                            if studio::pill_button(
-                                                ui,
-                                                palette,
-                                                "Download",
-                                                PillStyle::Primary,
-                                                idle,
-                                            )
-                                            .clicked()
-                                            {
-                                                install_sample_id = Some(sample.id.clone());
-                                            }
-                                        },
-                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if studio::pill_button(
+                                            ui,
+                                            palette,
+                                            "Download",
+                                            PillStyle::Primary,
+                                            idle,
+                                        )
+                                        .clicked()
+                                        {
+                                            install_sample_id = Some(sample.id.clone());
+                                        }
+                                    });
                                 });
                             });
                             ui.add_space(4.0);
@@ -3373,7 +3547,11 @@ impl Desktop {
                     let next_id = (0_i64..)
                         .find(|candidate| {
                             let s = candidate.to_string();
-                            !self.edit_draft.speakers.iter().any(|(id, _)| id.trim() == s)
+                            !self
+                                .edit_draft
+                                .speakers
+                                .iter()
+                                .any(|(id, _)| id.trim() == s)
                         })
                         .unwrap_or(0);
                     self.edit_draft
@@ -3441,9 +3619,7 @@ impl Desktop {
             }
             ManageScreen::ConfirmDelete(slot_id) => {
                 let slot = self.library.slot(slot_id).cloned();
-                let name = slot
-                    .as_ref()
-                    .map_or("Voice model", |s| s.name.as_str());
+                let name = slot.as_ref().map_or("Voice model", |s| s.name.as_str());
                 ui.label(
                     RichText::new(format!(
                         "Delete #{slot_id} ({name})? This permanently removes the model files from model_dir."
@@ -3505,14 +3681,7 @@ impl Desktop {
                 .icon_path
                 .as_deref()
                 .and_then(|p| self.portraits.get_or_load(ctx, p));
-            studio::paint_portrait(
-                ui.painter(),
-                icon_rect,
-                tex.as_ref(),
-                palette,
-                is_active,
-                8,
-            );
+            studio::paint_portrait(ui.painter(), icon_rect, tex.as_ref(), palette, is_active, 8);
             if interactive_icon && (icon_resp.hovered() || icon_resp.has_focus()) {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 let painter = ui.painter();
@@ -3587,11 +3756,9 @@ impl Desktop {
                         if studio::pill_button(ui, palette, "Unload", PillStyle::Secondary, idle)
                             .clicked()
                         {
-                            self.model_task(
-                                "Unloading model...",
-                                "Model unloaded",
-                                |engine| crate::management::select_model(engine, -1, true),
-                            );
+                            self.model_task("Unloading model...", "Model unloaded", |engine| {
+                                crate::management::select_model(engine, -1, true)
+                            });
                         }
                     } else if studio::pill_button(ui, palette, "Select", PillStyle::Primary, idle)
                         .clicked()
@@ -3682,8 +3849,10 @@ impl Desktop {
 
         if all_pth.is_empty() {
             ui.label(
-                RichText::new("No stored PyTorch (.pth / .safetensors) slots are available to merge.")
-                    .color(palette.muted),
+                RichText::new(
+                    "No stored PyTorch (.pth / .safetensors) slots are available to merge.",
+                )
+                .color(palette.muted),
             );
             return;
         }
@@ -3802,7 +3971,8 @@ impl Desktop {
 
         let target = self.merge_target_slot;
         let existing_target = self.library.slot(target).cloned();
-        let confirm_armed = self.merge_confirm_overwrite == Some(target) && existing_target.is_some();
+        let confirm_armed =
+            self.merge_confirm_overwrite == Some(target) && existing_target.is_some();
 
         if confirm_armed && let Some(existing) = &existing_target {
             egui::Frame::new()
@@ -3849,7 +4019,8 @@ impl Desktop {
                                             state.paths.clone().unwrap_or_default(),
                                         )
                                     };
-                                    let staging = crate::slots::Slot::prepare(&root, target, &assets)?;
+                                    let staging =
+                                        crate::slots::Slot::prepare(&root, target, &assets)?;
                                     merged.save_pytorch(&staging.payload.join("merged.pth"))?;
                                     let slot = staging.candidate("merged.pth", None)?;
                                     crate::management::install(engine, target, staging, slot)?;
@@ -3926,20 +4097,25 @@ impl Desktop {
                     .set_file_name("merged.pth")
                     .save_file()
             {
-                self.model_task("Merging checkpoints...", "Merged checkpoint saved", move |_| {
-                    anyhow::ensure!(
-                        !crate::slots::is_redirect(&output)?,
-                        "Invalid merged checkpoint path"
-                    );
-                    let merged = crate::checkpoint::Checkpoint::merge(&pairs)?;
-                    let temp = output.with_file_name(format!(".merge-{}", uuid::Uuid::new_v4()));
-                    merged.save_pytorch(&temp)?;
-                    if let Err(error) = std::fs::rename(&temp, &output) {
-                        let _ = std::fs::remove_file(&temp);
-                        return Err(error.into());
-                    }
-                    Ok(())
-                });
+                self.model_task(
+                    "Merging checkpoints...",
+                    "Merged checkpoint saved",
+                    move |_| {
+                        anyhow::ensure!(
+                            !crate::slots::is_redirect(&output)?,
+                            "Invalid merged checkpoint path"
+                        );
+                        let merged = crate::checkpoint::Checkpoint::merge(&pairs)?;
+                        let temp =
+                            output.with_file_name(format!(".merge-{}", uuid::Uuid::new_v4()));
+                        merged.save_pytorch(&temp)?;
+                        if let Err(error) = std::fs::rename(&temp, &output) {
+                            let _ = std::fs::remove_file(&temp);
+                            return Err(error.into());
+                        }
+                        Ok(())
+                    },
+                );
             }
         });
     }
@@ -4118,8 +4294,7 @@ impl Desktop {
                 ctx.copy_text(api_url);
                 self.copied_feedback = Some(("Copied URL", Instant::now()));
             }
-            if studio::pill_button(ui, palette, "Copy JSON", PillStyle::Secondary, true).clicked()
-            {
+            if studio::pill_button(ui, palette, "Copy JSON", PillStyle::Secondary, true).clicked() {
                 ctx.copy_text(self.server_info_cache.clone());
                 self.copied_feedback = Some(("Copied JSON", Instant::now()));
             }
@@ -4307,6 +4482,12 @@ impl Desktop {
     }
 }
 
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        self.stop_conversion();
+    }
+}
+
 impl eframe::App for Desktop {
     fn update(&mut self, context: &egui::Context, _: &mut eframe::Frame) {
         if self.applied_theme != Some(self.theme) {
@@ -4315,6 +4496,7 @@ impl eframe::App for Desktop {
         }
         let palette = Palette::for_mode(self.theme);
         self.poll_loading();
+        self.poll_colab_connect(context);
         self.poll_live_meter();
         self.sync_engine(context);
         self.handle_shortcuts(context);

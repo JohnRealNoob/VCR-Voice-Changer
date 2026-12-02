@@ -55,3 +55,28 @@ jobs:
         with:
           name: vc-rust-${{ matrix.platform }}
           path: package
+
+  publish-colab-linux:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: vc-rust-linux-x64
+          path: dist
+      - name: Publish rolling Linux binary for Colab
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp dist/vc-rust dist/vc-rust-linux-x64
+          if gh release view colab-linux-latest >/dev/null 2>&1; then
+            gh release upload colab-linux-latest dist/vc-rust-linux-x64 --clobber
+          else
+            gh release create colab-linux-latest dist/vc-rust-linux-x64 \
+              --title "Colab Linux Server (Latest)" \
+              --notes "Pre-built Linux x86_64 vc-rust binary for Google Colab GPU inference." \
+              --prerelease
+          fi

@@ -6,6 +6,7 @@
 /model_dir/
 /stored_setting.json
 /tmp/
+/colab_cache/
 /samples_0004_t.json
 /test_official_v1_v2.json
 /test_ddpn_v1_v2.json

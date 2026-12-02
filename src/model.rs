@@ -25,6 +25,56 @@ use crate::{
 const FEATURE_RATE: u32 = 16_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColabGpu {
+    #[default]
+    T4,
+    L4,
+    A100,
+    H100,
+}
+
+impl ColabGpu {
+    pub const ALL: [Self; 4] = [Self::T4, Self::L4, Self::A100, Self::H100];
+
+    pub fn cli_flag(self) -> &'static str {
+        match self {
+            Self::T4 => "T4",
+            Self::L4 => "L4",
+            Self::A100 => "A100",
+            Self::H100 => "H100",
+        }
+    }
+
+    pub fn backend_name(self) -> &'static str {
+        match self {
+            Self::T4 => "Colab-T4",
+            Self::L4 => "Colab-L4",
+            Self::A100 => "Colab-A100",
+            Self::H100 => "Colab-H100",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::T4 => "Colab GPU (T4 - 16 GB, low cost)",
+            Self::L4 => "Colab GPU (L4 - 24 GB, fast)",
+            Self::A100 => "Colab GPU (A100 - 40/80 GB)",
+            Self::H100 => "Colab GPU (H100 - 80 GB)",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "t4" | "colab" | "colab-t4" => Some(Self::T4),
+            "l4" | "colab-l4" => Some(Self::L4),
+            "a100" | "colab-a100" => Some(Self::A100),
+            "h100" | "colab-h100" => Some(Self::H100),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Backend {
     #[default]
     Cpu,
@@ -32,6 +82,7 @@ pub enum Backend {
     DirectMl(i32),
     Rocm(i32),
     CoreMl,
+    Colab(ColabGpu),
 }
 
 impl Backend {
@@ -42,12 +93,25 @@ impl Backend {
             Self::DirectMl(_) => "DirectML",
             Self::Rocm(_) => "ROCm",
             Self::CoreMl => "CoreML",
+            Self::Colab(gpu) => gpu.backend_name(),
+        }
+    }
+
+    pub fn is_colab(self) -> bool {
+        matches!(self, Self::Colab(_))
+    }
+
+    pub fn colab_gpu(self) -> Option<ColabGpu> {
+        match self {
+            Self::Colab(gpu) => Some(gpu),
+            _ => None,
         }
     }
 
     pub fn gpu(self) -> i32 {
         match self {
             Self::Cpu | Self::CoreMl => -1,
+            Self::Colab(_) => -2,
             Self::Cuda(id) | Self::DirectMl(id) | Self::Rocm(id) => id,
         }
     }
@@ -59,6 +123,7 @@ impl Backend {
             Self::DirectMl(_) => Self::DirectMl(id),
             Self::Rocm(_) => Self::Rocm(id),
             Self::CoreMl => Self::CoreMl,
+            Self::Colab(gpu) => Self::Colab(gpu),
         }
     }
 
@@ -178,6 +243,11 @@ impl Backend {
                         .build()
                         .error_on_failure()])
                     .map_err(|error| anyhow::anyhow!("{error}"))?
+            }
+            Self::Colab(_) => {
+                anyhow::bail!(
+                    "Colab backend runs remotely on connect and does not open a local ONNX session"
+                )
             }
         };
         Ok(builder)

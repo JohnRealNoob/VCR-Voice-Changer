@@ -3,6 +3,7 @@
 mod api;
 mod audio;
 mod checkpoint;
+mod colab;
 mod desktop;
 mod dsp;
 mod engine;
@@ -63,18 +64,21 @@ fn main() -> anyhow::Result<()> {
                 merge = Some((output, inputs));
             }
             "--backend" => {
-                backend = Some(match argument(&mut args, "--backend")?.as_str() {
+                let raw = argument(&mut args, "--backend")?;
+                backend = Some(match raw.as_str() {
                     "cpu" => model::Backend::Cpu,
                     "cuda" => model::Backend::Cuda(0),
                     "directml" | "dml" => model::Backend::DirectMl(0),
                     "rocm" => model::Backend::Rocm(0),
                     "coreml" => model::Backend::CoreMl,
-                    name => anyhow::bail!("Unknown inference backend: {name}"),
+                    name => model::ColabGpu::parse(name)
+                        .map(model::Backend::Colab)
+                        .ok_or_else(|| anyhow::anyhow!("Unknown inference backend: {name}"))?,
                 })
             }
             "--help" | "-h" => {
                 println!(
-                    "vc-rust [--server-only] [--port PORT] [--model MODEL] [--index FILE.index] [--backend cpu|cuda|directml|rocm|coreml]\nvc-rust --model CHECKPOINT --export-onnx OUTPUT.onnx\nvc-rust --model PITCH_CHECKPOINT --export-pitch-onnx OUTPUT.onnx\nvc-rust --merge OUTPUT CHECKPOINT STRENGTH [CHECKPOINT STRENGTH ...]\nvc-rust --download-assets"
+                    "vc-rust [--server-only] [--port PORT] [--model MODEL] [--index FILE.index] [--backend cpu|cuda|directml|rocm|coreml|colab|colab-t4|colab-l4|colab-a100|colab-h100]\nvc-rust --model CHECKPOINT --export-onnx OUTPUT.onnx\nvc-rust --model PITCH_CHECKPOINT --export-pitch-onnx OUTPUT.onnx\nvc-rust --merge OUTPUT CHECKPOINT STRENGTH [CHECKPOINT STRENGTH ...]\nvc-rust --download-assets"
                 );
                 return Ok(());
             }
@@ -118,6 +122,14 @@ fn main() -> anyhow::Result<()> {
     let cli_model = !paths.voice.as_os_str().is_empty();
     if paths.voice.as_os_str().is_empty() {
         anyhow::ensure!(paths.index.is_none(), "--index requires --model");
+    } else if backend.is_colab() {
+        anyhow::ensure!(
+            paths.voice.is_file(),
+            "Voice model file not found: {}",
+            paths.voice.display()
+        );
+        let loaded = paths.configured(state.pitch_detector.as_deref(), state.force_fp32)?;
+        state.change_colab_model(loaded, backend, None);
     } else {
         let loaded = paths.configured(state.pitch_detector.as_deref(), state.force_fp32)?;
         let model = loaded.open(backend)?;
@@ -180,6 +192,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(control) = engine.lock().unwrap().audio_control.clone() {
         let _ = control.set(false);
     }
+    engine.lock().unwrap().disconnect_colab();
     result
 }
 
