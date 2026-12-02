@@ -51,39 +51,11 @@ jobs:
           VC_BINARY: ${{ matrix.binary }}
         run: |
           mkdir -p package
-          cp "$VC_BINARY" README.md LICENSE package/
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            cp run-cuda.ps1 "Start Voice Changer.cmd" "Start Voice Changer (Colab GPU).cmd" package/
-          fi
+          cp "$VC_BINARY" package/
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: vc-rust-${{ matrix.platform }}
           path: package
-
-  publish-colab-linux:
-    needs: build
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    runs-on: ubuntu-22.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v5
-        with:
-          name: vc-rust-linux-x64
-          path: dist
-      - name: Publish rolling Linux binary for Colab
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          cp dist/vc-rust dist/vc-rust-linux-x64
-          if gh release view colab-linux-latest >/dev/null 2>&1; then
-            gh release upload colab-linux-latest dist/vc-rust-linux-x64 --clobber
-          else
-            gh release create colab-linux-latest dist/vc-rust-linux-x64 \
-              --title "Colab Linux Server (Latest)" \
-              --notes "Pre-built Linux x86_64 vc-rust binary for Google Colab GPU inference." \
-              --prerelease
-          fi
 
   publish-release:
     needs: build
@@ -95,22 +67,34 @@ jobs:
       - uses: actions/download-artifact@v5
         with:
           path: artifacts
-      - name: Package and publish GitHub Release
+      - name: Publish streamlined GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
           mkdir -p release
           cp artifacts/vc-rust-windows-x64/vc-rust.exe release/vc-rust-windows-x64.exe
-          (cd artifacts/vc-rust-windows-x64 && zip -r ../../release/vc-rust-windows-x64.zip .)
           cp artifacts/vc-rust-linux-x64/vc-rust release/vc-rust-linux-x64
-          tar -czf release/vc-rust-linux-x64.tar.gz -C artifacts/vc-rust-linux-x64 .
-          tar -czf release/vc-rust-macos-x64.tar.gz -C artifacts/vc-rust-macos-x64 .
-          tar -czf release/vc-rust-macos-arm64.tar.gz -C artifacts/vc-rust-macos-arm64 .
+          cp artifacts/vc-rust-macos-x64/vc-rust release/vc-rust-macos-x64
+          cp artifacts/vc-rust-macos-arm64/vc-rust release/vc-rust-macos-arm64
+          chmod +x release/vc-rust-linux-x64 release/vc-rust-macos-x64 release/vc-rust-macos-arm64
+          NOTES=$(cat <<EOF
+          Pre-compiled standalone binaries (no archive extraction required):
+
+          - **Windows (x64)**: \`vc-rust-windows-x64.exe\`
+          - **Linux (x64)** (also used automatically by Google Colab GPU backend): \`vc-rust-linux-x64\`
+          - **macOS (Apple Silicon)**: \`vc-rust-macos-arm64\`
+          - **macOS (Intel)**: \`vc-rust-macos-x64\`
+
+          ### Highlights
+          - Native Google Colab GPU inference backend (\`T4\`, \`L4\`, \`A100\`, \`H100\`) with strict connect-on-Start and guaranteed disconnect-on-Stop (\`0 CU/hr\` while idle).
+          - Automatic pre-built Linux server download on Colab (zero Rust compilation on the VM).
+          EOF
+          )
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release/* --clobber
           else
             gh release create "$TAG" release/* \
               --title "VC-RUST $TAG" \
-              --generate-notes
+              --notes "$NOTES"
           fi

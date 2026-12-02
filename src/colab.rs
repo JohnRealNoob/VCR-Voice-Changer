@@ -24,7 +24,8 @@ use crate::{
 
 const REMOTE_PORT: u16 = 18888;
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 90;
-const DEFAULT_PREBUILT_LINUX_URL: &str = "https://github.com/JohnRealNoob/VCR-Voice-Changer/releases/download/colab-linux-latest/vc-rust-linux-x64";
+const DEFAULT_PREBUILT_LINUX_URL: &str =
+    "https://github.com/JohnRealNoob/VCR-Voice-Changer/releases/latest/download/vc-rust-linux-x64";
 const CONTENTVEC_URL: &str = "https://huggingface.co/wok000/weights_gpl/resolve/c2f3e4a8884dba0995347dfe24dc0ad40acb9eb7/content-vec/contentvec-f.onnx";
 
 #[derive(Clone, Copy, PartialEq)]

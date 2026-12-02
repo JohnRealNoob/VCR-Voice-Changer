@@ -2,6 +2,40 @@
 
 VC-RUST is a native desktop port of the Voice Changer checkout at source revision 2d71b8e78c57a2895dd1e2460f93ebc851b22873. The desktop app and loopback server share the same RVC conversion pipeline. The executable runs without Python, PyTorch, or Node.js.
 
+## Quick Start (Pre-compiled Releases)
+
+Download the standalone binary for your platform from [GitHub Releases](https://github.com/JohnRealNoob/VCR-Voice-Changer/releases/latest) (no `.zip` extraction required):
+
+| Platform | Direct Binary |
+| --- | --- |
+| Windows (x64) | [`vc-rust-windows-x64.exe`](https://github.com/JohnRealNoob/VCR-Voice-Changer/releases/latest/download/vc-rust-windows-x64.exe) |
+| Linux (x64) | [`vc-rust-linux-x64`](https://github.com/JohnRealNoob/VCR-Voice-Changer/releases/latest/download/vc-rust-linux-x64) |
+| macOS (Apple Silicon) | [`vc-rust-macos-arm64`](https://github.com/JohnRealNoob/VCR-Voice-Changer/releases/latest/download/vc-rust-macos-arm64) |
+| macOS (Intel) | [`vc-rust-macos-x64`](https://github.com/JohnRealNoob/VCR-Voice-Changer/releases/latest/download/vc-rust-macos-x64) |
+
+Pre-built binaries are published only on GitHub Releases and are not committed to the repository.
+
+## Google Colab GPU Inference
+
+Run RVC inference remotely on a Google Colab Pro GPU directly from the desktop app—no local NVIDIA GPU or local ONNX Runtime required.
+
+### Prerequisites
+1. Install the Google Colab CLI: `uv tool install google-colab-cli` (or `pip install google-colab-cli`) and authenticate (`colab status`).
+2. Ensure OpenSSH (`ssh`) and an SSH key (`~/.ssh/id_ed25519`) are available on your machine.
+
+### Usage
+- **Desktop**: In **Audio settings → Compute backend**, select a Colab GPU:
+  - `Colab GPU (T4 - 16 GB, low cost)` — recommended default for real-time RVC
+  - `Colab GPU (L4 - 24 GB, fast)` — faster Ada GPU
+  - `Colab GPU (A100 - 40/80 GB)` / `Colab GPU (H100 - 80 GB)`
+- **CLI**: Launch directly with `--backend colab-t4` (or `colab-l4`, `colab-a100`, `colab-h100`), or double-click **Start Voice Changer (Colab GPU).cmd** on Windows.
+
+### Strict Connect / Disconnect (0 CU/hr when idle)
+- **Idle**: Selecting a voice model or Colab backend does **not** allocate a Colab VM (`0 CU/hr`).
+- **Start**: Clicking **Start** provisions the chosen Colab GPU, downloads the pre-built `vc-rust-linux-x64` binary from GitHub Releases directly on the VM (zero Rust compilation), installs `onnxruntime-gpu` + pretrained ONNX assets, uploads your selected voice model (and optional `.index`), and streams audio over a private OpenSSH loopback tunnel (`colab ssh --proxy-mode --rm`).
+- **Stop**: Clicking **Stop**, **Cancel**, or closing the window immediately kills the tunnel and runs `colab stop -s <session>`. A server-side idle watchdog also polls `/api/idle` and calls `google.colab.runtime.unassign()` after `90s` of inactivity (override with `VC_COLAB_IDLE_TIMEOUT_SECS`) to prevent leaked sessions if your machine disconnects or crashes.
+- **Optional overrides**: `VC_COLAB_LINUX_BIN` (path to a local Linux `vc-rust` binary), `VC_COLAB_LINUX_BIN_URL` (custom pre-built binary URL), `VC_COLAB_IDLE_TIMEOUT_SECS` (idle auto-unassign timeout in seconds).
+
 ## Windows NVIDIA setup
 
 Double-click **Start Voice Changer.cmd** in File Explorer. The launcher uses the original Windows CUDA package at `..\voice-changer\dist\windows-cuda\MMVCServerSIO`, relative to the launcher directory. From a source checkout, the launcher builds the app on first run if needed. That build requires Rust 1.96.1 or later and the MSVC toolchain.
