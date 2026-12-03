@@ -77,6 +77,7 @@ jobs:
       - name: Publish streamlined GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
           mkdir -p release
@@ -98,10 +99,11 @@ jobs:
           - Automatic pre-built Linux server download on Colab (zero Rust compilation on the VM).
           EOF
           )
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release/* --clobber
+          if gh release view "$TAG" -R "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/* -R "$GH_REPO" --clobber
           else
             gh release create "$TAG" release/* \
+              -R "$GH_REPO" \
               --title "VC-RUST $TAG" \
               --notes "$NOTES"
           fi
