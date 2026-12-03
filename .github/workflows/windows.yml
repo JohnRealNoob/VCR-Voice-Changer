@@ -26,10 +26,11 @@ jobs:
           - runner: macos-15-intel
             platform: macos-x64
             binary: target/release/vc-rust
-          - runner: macos-latest
+          - runner: macos-15
             platform: macos-arm64
             binary: target/release/vc-rust
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7.0.1
         with:
