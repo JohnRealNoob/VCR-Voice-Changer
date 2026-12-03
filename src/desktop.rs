@@ -33,6 +33,7 @@ const PITCH_DETECTORS: &[(&str, &str)] = &[
     ("crepe_full_onnx", "CREPE Full (ONNX)"),
     ("crepe_full", "CREPE Full (PyTorch)"),
 ];
+#[cfg(windows)]
 const SAMPLE_RATES: &[u32] = &[16_000, 32_000, 44_100, 48_000, 96_000, 192_000];
 
 pub fn run(
@@ -2394,6 +2395,7 @@ impl Desktop {
             });
             ui.add_space(10.0);
 
+            #[cfg_attr(not(windows), allow(unused_mut))]
             let mut use_cpal = true;
             #[cfg(windows)]
             if crate::portaudio::configured() {

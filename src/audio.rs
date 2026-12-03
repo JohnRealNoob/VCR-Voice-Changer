@@ -302,6 +302,7 @@ pub fn resolve_named_index(
     saved_index.filter(|&index| index < names.len())
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn resolve_native_device_id(devices: &[Value], saved_name: Option<&str>, saved_id: i32) -> i32 {
     if let Some(target) = saved_name.filter(|name| !name.is_empty()) {
         if saved_id >= 0
