@@ -1,4 +1,8 @@
 /target/
+/dist/
+/release/
+/package/
+/artifacts/
 /models/
 /pretrain/
 /uploads/
@@ -10,4 +14,5 @@
 /samples_0004_t.json
 /test_official_v1_v2.json
 /test_ddpn_v1_v2.json
+*.exe
 *.wav

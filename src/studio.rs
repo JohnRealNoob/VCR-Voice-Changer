@@ -600,10 +600,8 @@ fn load_portrait_texture(ctx: &egui::Context, path: &Path) -> Option<TextureHand
     if width == 0 || height == 0 {
         return None;
     }
-    let color_image = ColorImage::from_rgba_unmultiplied(
-        [width as usize, height as usize],
-        image.as_raw(),
-    );
+    let color_image =
+        ColorImage::from_rgba_unmultiplied([width as usize, height as usize], image.as_raw());
     Some(ctx.load_texture(
         format!("slot-portrait:{}", path.display()),
         color_image,

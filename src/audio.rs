@@ -779,9 +779,7 @@ impl LiveAudio {
             .max(1);
         let playback = Arc::new(Playback::new(block_out, output_rate));
         let monitor = monitor_rate.map(|rate| {
-            let monitor_block = (block * rate as usize)
-                .div_ceil(input_rate as usize)
-                .max(1);
+            let monitor_block = (block * rate as usize).div_ceil(input_rate as usize).max(1);
             (Arc::new(Playback::new(monitor_block, rate)), rate)
         });
         let meter = Arc::new(Mutex::new(Meter {
