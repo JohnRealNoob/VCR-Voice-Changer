@@ -944,5 +944,6 @@ mod tests {
         assert!(idle_resp["idleSeconds"].as_u64().is_some());
 
         client.detach();
+        rt.shutdown_background();
     }
 }
